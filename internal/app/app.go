@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -41,9 +42,20 @@ func Run() error {
 		return err
 	}
 	defer db.Close()
-	recordings, err := audio.NewDisk(cfg.AudioDir)
+	recordings := audio.NewS3(audio.S3Config{
+		Endpoint:  cfg.S3Endpoint,
+		Region:    cfg.S3Region,
+		Bucket:    cfg.S3Bucket,
+		AccessKey: cfg.S3AccessKey,
+		SecretKey: cfg.S3SecretKey,
+		Prefix:    cfg.S3Prefix,
+		PathStyle: cfg.S3PathStyle,
+	})
+	pingCtx, cancelPing := context.WithTimeout(ctx, 15*time.Second)
+	err = recordings.Ping(pingCtx)
+	cancelPing()
 	if err != nil {
-		return err
+		return fmt.Errorf("check S3 bucket %q at %s: %w", cfg.S3Bucket, cfg.S3Endpoint, err)
 	}
 
 	authService, err := auth.NewService(db, cfg.SessionTTL)
@@ -59,10 +71,12 @@ func Run() error {
 			"username", cfg.BootstrapUser)
 	}
 	go sweepSessions(ctx, db)
+	go sweepUploads(ctx, db, recordings, cfg.UploadTTL)
 
 	asr := transcribe.NewClient(cfg.ASRURL, cfg.ASRTimeout)
 	worker := jobs.NewWorker(db, recordings, asr)
-	healthHandler := &health.Handler{ASROK: asr.Healthy}
+	worker.SetAudioURLTTL(cfg.ASRAudioURLTTL)
+	healthHandler := &health.Handler{ASROK: asr.Healthy, S3OK: health.Cached(30*time.Second, recordings.Ping)}
 	if cfg.LLMURL != "" {
 		model := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMTimeout)
 		worker.EnableCards(card.NewGenerator(model, card.VetAppointment))
@@ -77,6 +91,9 @@ func Run() error {
 	appointmentsHandler := appointments.NewHandler(db, recordings, worker)
 	appointmentsHandler.MaxUpload = cfg.MaxUploadBytes
 	appointmentsHandler.UploadTimeout = cfg.UploadTimeout
+	appointmentsHandler.PartSize = cfg.UploadPartSize
+	appointmentsHandler.PartURLTTL = cfg.UploadPartURLTTL
+	appointmentsHandler.AudioURLTTL = cfg.AudioURLTTL
 
 	router := server.NewRouter(healthHandler, authService, appointmentsHandler)
 	srv := server.New(cfg, router)
@@ -98,6 +115,37 @@ func sweepSessions(ctx context.Context, db *store.DB) {
 		case now := <-ticker.C:
 			if err := db.DeleteExpiredSessions(ctx, now); err != nil {
 				slog.Warn("sweep sessions", "error", err)
+			}
+		}
+	}
+}
+
+// sweepUploads aborts uploads a client started and never finished, so S3 does
+// not keep their parts (and bill for them) forever.
+func sweepUploads(ctx context.Context, db *store.DB, recordings audio.Store, idle time.Duration) {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			stale, err := db.StaleUploads(ctx, now.Add(-idle))
+			if err != nil {
+				slog.Warn("sweep uploads", "error", err)
+				continue
+			}
+			for _, a := range stale {
+				err := recordings.AbortUpload(ctx, a.AudioKey, a.UploadID)
+				if err != nil && !errors.Is(err, audio.ErrNoUpload) {
+					slog.Warn("abort stale upload", "id", a.ID, "error", err)
+					continue
+				}
+				if err := db.DeleteUploading(ctx, a.ID, ""); err != nil && !errors.Is(err, store.ErrNotFound) {
+					slog.Warn("delete stale upload", "id", a.ID, "error", err)
+					continue
+				}
+				slog.Info("aborted stale upload", "id", a.ID)
 			}
 		}
 	}

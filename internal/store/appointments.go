@@ -12,6 +12,9 @@ import (
 type Status string
 
 const (
+	// StatusUploading: the client is still sending parts to S3. Such rows are
+	// hidden from the history list and never picked up by the worker.
+	StatusUploading    Status = "uploading"
 	StatusQueued       Status = "queued"
 	StatusTranscribing Status = "transcribing"
 	StatusRoles        Status = "roles"
@@ -24,13 +27,16 @@ const (
 )
 
 type Appointment struct {
-	ID          string
-	UserID      string
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-	Filename    string
-	AudioKey    string
-	AudioBytes  int64
+	ID         string
+	UserID     string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	Filename   string
+	AudioKey   string
+	AudioBytes int64
+	// UploadID is the S3 multipart upload while the status is uploading.
+	UploadID    string
+	ContentType string
 	DurationSec float64
 	Status      Status
 	Progress    int
@@ -46,15 +52,63 @@ type Appointment struct {
 }
 
 const appointmentColumns = `id, user_id, created_at, updated_at, filename, audio_key, audio_bytes, duration_sec,
-	status, progress, error, transcript, roles, waveform, card_generated, card, card_edited_at, card_error`
+	status, progress, error, transcript, roles, waveform, card_generated, card, card_edited_at, card_error,
+	upload_id, content_type`
 
+// CreateAppointment inserts a row. Status defaults to queued (a recording that
+// is already in S3); pass StatusUploading with an UploadID for a direct upload.
 func (s *DB) CreateAppointment(ctx context.Context, a Appointment) error {
+	if a.Status == "" {
+		a.Status = StatusQueued
+	}
+	var uploadID any
+	if a.UploadID != "" {
+		uploadID = a.UploadID
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO appointments (id, user_id, created_at, updated_at, filename, audio_key, audio_bytes, status, progress)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-		a.ID, a.UserID, ms(a.CreatedAt), ms(a.CreatedAt), a.Filename, a.AudioKey, a.AudioBytes, StatusQueued,
+		`INSERT INTO appointments (id, user_id, created_at, updated_at, filename, audio_key, audio_bytes, status, progress, upload_id, content_type)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		a.ID, a.UserID, ms(a.CreatedAt), ms(a.CreatedAt), a.Filename, a.AudioKey, a.AudioBytes, a.Status, uploadID, a.ContentType,
 	)
 	return err
+}
+
+// TouchUpload keeps an unfinished upload alive: the sweeper only aborts the idle ones.
+func (s *DB) TouchUpload(ctx context.Context, id, userID string) error {
+	return s.exec(ctx, `UPDATE appointments SET updated_at = ? WHERE id = ? AND user_id = ? AND status = ?`,
+		ms(time.Now()), id, userID, StatusUploading)
+}
+
+// FinishUpload moves a finished upload into the queue. ErrNotFound when the
+// appointment is not uploading (already queued, cancelled or someone else's).
+func (s *DB) FinishUpload(ctx context.Context, id, userID string) error {
+	return s.exec(ctx,
+		`UPDATE appointments SET status = ?, upload_id = NULL, progress = 0, updated_at = ?
+		 WHERE id = ? AND user_id = ? AND status = ?`,
+		StatusQueued, ms(time.Now()), id, userID, StatusUploading)
+}
+
+// DeleteUploading removes an appointment that never finished uploading. An
+// empty userID matches any user (the sweeper).
+func (s *DB) DeleteUploading(ctx context.Context, id, userID string) error {
+	query := `DELETE FROM appointments WHERE id = ? AND status = ?`
+	args := []any{id, StatusUploading}
+	if userID != "" {
+		query += ` AND user_id = ?`
+		args = append(args, userID)
+	}
+	return s.exec(ctx, query, args...)
+}
+
+// StaleUploads lists uploads nobody has touched since before.
+func (s *DB) StaleUploads(ctx context.Context, before time.Time) ([]Appointment, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+appointmentColumns+` FROM appointments WHERE status = ? AND updated_at < ?`,
+		StatusUploading, ms(before))
+	if err != nil {
+		return nil, err
+	}
+	return scanAppointments(rows)
 }
 
 // Appointment returns an appointment of the given user; any user's when userID is empty.
@@ -84,8 +138,9 @@ func (s *DB) Appointment(ctx context.Context, id, userID string) (Appointment, e
 // list does not need them and they are the bulk of a row.
 func (s *DB) ListAppointments(ctx context.Context, userID string, before time.Time, limit int) ([]Appointment, error) {
 	query := `SELECT id, user_id, created_at, updated_at, filename, audio_key, audio_bytes, duration_sec,
-		status, progress, error, NULL, roles, NULL, card_generated, card, card_edited_at, card_error
-		FROM appointments WHERE user_id = ?`
+		status, progress, error, NULL, roles, NULL, card_generated, card, card_edited_at, card_error,
+		upload_id, content_type
+		FROM appointments WHERE user_id = ? AND status <> '` + string(StatusUploading) + `'`
 	args := []any{userID}
 	if !before.IsZero() {
 		query += ` AND created_at < ?`
@@ -226,12 +281,14 @@ func scanAppointments(rows *sql.Rows) ([]Appointment, error) {
 		var status string
 		var transcript, roles, waveform, cardGenerated, card sql.NullString
 		var edited sql.NullInt64
+		var uploadID sql.NullString
 		if err := rows.Scan(&a.ID, &a.UserID, &created, &updated, &a.Filename, &a.AudioKey, &a.AudioBytes, &duration,
-			&status, &a.Progress, &a.Error, &transcript, &roles, &waveform, &cardGenerated, &card, &edited, &a.CardError); err != nil {
+			&status, &a.Progress, &a.Error, &transcript, &roles, &waveform, &cardGenerated, &card, &edited, &a.CardError, &uploadID, &a.ContentType); err != nil {
 			return nil, err
 		}
 		a.CreatedAt, a.UpdatedAt = fromMS(created), fromMS(updated)
 		a.DurationSec = duration.Float64
+		a.UploadID = uploadID.String
 		a.Status = Status(status)
 		a.Transcript, a.Roles, a.Waveform = raw(transcript), raw(roles), raw(waveform)
 		a.CardGenerated, a.Card = raw(cardGenerated), raw(card)

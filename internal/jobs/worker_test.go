@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,10 +21,9 @@ type fakeRunner struct {
 	body  atomic.Value
 }
 
-func (f *fakeRunner) Transcribe(_ context.Context, _ string, body io.Reader) (Result, error) {
+func (f *fakeRunner) Transcribe(_ context.Context, _, audioURL string) (Result, error) {
 	n := f.calls.Add(1)
-	data, _ := io.ReadAll(body)
-	f.body.Store(string(data))
+	f.body.Store(audioURL)
 	if n <= f.busy {
 		return Result{}, ErrBusy
 	}
@@ -71,7 +68,7 @@ func (f *fakeCards) Make(_ context.Context, lines []card.Line, roles map[string]
 
 type env struct {
 	db  *store.DB
-	rec *audio.Disk
+	rec *audio.Memory
 }
 
 func newEnv(t *testing.T) env {
@@ -82,10 +79,7 @@ func newEnv(t *testing.T) env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	rec, err := audio.NewDisk(filepath.Join(dir, "audio"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rec := audio.NewMemory()
 	if err := db.CreateUser(context.Background(), store.User{ID: "u1", Username: "u1", PasswordHash: "x", DisplayName: "u1", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +88,6 @@ func newEnv(t *testing.T) env {
 
 func (e env) addRecording(t *testing.T, id string) {
 	t.Helper()
-	if _, err := e.rec.Put(id+".wav", strings.NewReader("RIFF-"+id), 1<<20); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.db.CreateAppointment(context.Background(), store.Appointment{ID: id, UserID: "u1", CreatedAt: time.Now(), Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9}); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +129,7 @@ func TestPipelineMakesTranscriptThenCard(t *testing.T) {
 	}
 
 	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
-	if runner.body.Load() != "RIFF-a1" {
+	if runner.body.Load() != "https://s3.test/a1.wav?signature=x" {
 		t.Fatalf("runner got %q", runner.body.Load())
 	}
 	var tr Result
@@ -227,7 +218,7 @@ func TestBusyRunnerIsRetriedWithFreshBody(t *testing.T) {
 
 	waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	// Every attempt must send the whole file, not what a failed one left unread.
-	if runner.calls.Load() != 4 || runner.body.Load() != "RIFF-a1" {
+	if runner.calls.Load() != 4 || runner.body.Load() != "https://s3.test/a1.wav?signature=x" {
 		t.Fatalf("calls=%d body=%q", runner.calls.Load(), runner.body.Load())
 	}
 }
@@ -281,9 +272,9 @@ type progressRunner struct {
 	release chan struct{}
 }
 
-func (p *progressRunner) Transcribe(ctx context.Context, name string, body io.Reader) (Result, error) {
+func (p *progressRunner) Transcribe(ctx context.Context, name, audioURL string) (Result, error) {
 	<-p.release
-	return p.fakeRunner.Transcribe(ctx, name, body)
+	return p.fakeRunner.Transcribe(ctx, name, audioURL)
 }
 
 func (p *progressRunner) Progress(context.Context) (float64, bool, error) {

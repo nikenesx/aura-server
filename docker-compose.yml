@@ -95,7 +95,7 @@ services:
       LLM_URL: http://llm:8000
       DATA_DIR: /data
     volumes:
-      # SQLite and the recordings. Losing it loses every doctor's history.
+      # SQLite only: recordings are in S3. Losing it loses every doctor's history.
       - api-data:/data
     ports:
       - "8080:8080"

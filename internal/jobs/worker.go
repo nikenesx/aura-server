@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"sync"
 	"time"
@@ -48,12 +47,14 @@ type Appointments interface {
 	Fail(ctx context.Context, id, message string) error
 }
 
+// Recordings hands out temporary links the ASR service downloads from; it
+// never holds S3 credentials itself.
 type Recordings interface {
-	Open(key string) (audio.File, error)
+	PresignGet(ctx context.Context, key string, ttl time.Duration, filename, contentType string) (string, error)
 }
 
 type Runner interface {
-	Transcribe(ctx context.Context, filename string, body io.Reader) (Result, error)
+	Transcribe(ctx context.Context, filename, audioURL string) (Result, error)
 }
 
 // ProgressReporter is a Runner that can say how far the recording in flight
@@ -74,6 +75,9 @@ type Worker struct {
 	runner Runner
 	cards  CardMaker
 
+	// audioURLTTL is how long the link given to ASR stays valid.
+	audioURLTTL time.Duration
+
 	wakeTranscribe chan struct{}
 	wakeCards      chan struct{}
 
@@ -90,6 +94,7 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		db:             db,
 		audio:          recordings,
 		runner:         runner,
+		audioURLTTL:    2 * time.Hour,
 		wakeTranscribe: make(chan struct{}, 1),
 		wakeCards:      make(chan struct{}, 1),
 		busyMinDelay:   2 * time.Second,
@@ -100,6 +105,12 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		errorPause:    5 * time.Second,
 		progressEvery: time.Second,
 	}
+}
+
+// SetAudioURLTTL sets how long the recording link given to ASR is valid. It
+// must outlast a busy ASR's wait plus the download.
+func (w *Worker) SetAudioURLTTL(d time.Duration) {
+	w.audioURLTTL = d
 }
 
 // EnableCards labels speakers and makes a card after every transcript. Call
@@ -213,9 +224,9 @@ func (w *Worker) transcribe(ctx context.Context, a store.Appointment) error {
 	return nil
 }
 
-// runASR sends the recording, retrying while the runner is busy with backoff
-// up to busyMaxDelay, and gives up after busyGiveUp. The file is reopened for
-// each attempt because a failed request may have read part of it.
+// runASR points the runner at the recording, retrying while it is busy with
+// backoff up to busyMaxDelay, and gives up after busyGiveUp. Each attempt gets
+// a fresh link, since a long wait can outlive the previous one.
 func (w *Worker) runASR(ctx context.Context, a store.Appointment) (Result, error) {
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -234,12 +245,11 @@ func (w *Worker) runASR(ctx context.Context, a store.Appointment) (Result, error
 	deadline := time.Now().Add(w.busyGiveUp)
 	delay := w.busyMinDelay
 	for {
-		f, err := w.audio.Open(a.AudioKey)
+		link, err := w.audio.PresignGet(ctx, a.AudioKey, w.audioURLTTL, a.Filename, audio.ContentType(a.AudioKey))
 		if err != nil {
 			return Result{}, err
 		}
-		result, err := w.runner.Transcribe(ctx, a.Filename, f)
-		_ = f.Close()
+		result, err := w.runner.Transcribe(ctx, a.Filename, link)
 		if !errors.Is(err, ErrBusy) || time.Now().Add(delay).After(deadline) {
 			return result, err
 		}

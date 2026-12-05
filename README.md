@@ -161,6 +161,25 @@ python evaluate.py reference.json result.json     # WER, cpWER, DER against a ha
 
 A reference is `{"segments": [{"start", "end", "speaker", "text"}]}`. Write numbers the way GigaAM does (digits), or WER counts the difference as errors.
 
+## Recordings in S3
+
+Audio never passes through the API. The desktop app uploads it straight to the bucket in parts, and the ASR service downloads it by a temporary link.
+
+1. `POST /v1/appointments` with JSON `{"filename", "size_bytes"}` → `201 {"id", "part_size", "part_count"}`; the appointment is `uploading` and hidden from the history.
+2. `POST /v1/appointments/{id}/upload/parts` with `{"part_numbers": [1, 2, 3]}` → presigned `PUT` URLs. The client sends each part with a `Content-Length` and keeps the `ETag` header of the answer.
+3. `GET /v1/appointments/{id}/upload` lists the parts S3 already has, to resume after a break.
+4. `POST /v1/appointments/{id}/upload/complete` with `{"parts": [{"part_number", "etag"}]}` → `202`. The server checks the stored size against `size_bytes` (`422` on mismatch) and queues the appointment. Repeating the call is harmless.
+5. `DELETE /v1/appointments/{id}/upload` cancels an unfinished upload.
+6. `GET /v1/appointments/{id}/audio` answers `302` with a temporary S3 link (it supports Range, so the player can seek).
+
+Posting a multipart `file` field to `POST /v1/appointments` still works for older clients; the server streams it into S3.
+
+Check a bucket before first use (it writes only under `s3check/` and cleans up):
+
+```bash
+S3_ENDPOINT=... S3_BUCKET=... S3_ACCESS_KEY=... S3_SECRET_KEY=... go run ./cmd/s3check
+```
+
 ## Configuration
 
 | Variable        | Default                         | Description                          |
@@ -168,9 +187,19 @@ A reference is `{"segments": [{"start", "end", "speaker", "text"}]}`. Write numb
 | `HTTP_ADDR`     | `:8080`                         | HTTP listen address                  |
 | `LOG_LEVEL`     | `info`                          | Log level                            |
 | `ASR_URL`       | `http://127.0.0.1:8090`         | Python ASR worker                    |
-| `MAX_UPLOAD_BYTES` | `104857600`                  | Upload size limit                    |
+| `MAX_UPLOAD_BYTES` | `536870912`                  | Upload size limit                    |
 | `ASR_TIMEOUT`   | `30m`                           | Worker timeout                       |
-| `JOB_TTL`       | `2h`                            | In-memory job lifetime               |
+| `S3_ENDPOINT`   | required                        | S3 endpoint, e.g. `https://s3.twcstorage.ru` |
+| `S3_REGION`     | `ru-1`                          | S3 region                            |
+| `S3_BUCKET`     | required                        | Bucket with recordings (private)     |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | required      | Bucket credentials; keep them out of git |
+| `S3_PREFIX`     | empty                           | Key prefix, `dev/` locally, `prod/` in production |
+| `S3_PATH_STYLE` | `true`                          | Path-style addressing                |
+| `UPLOAD_PART_SIZE` | `16777216`                   | Multipart piece size in bytes (min 5 MiB) |
+| `UPLOAD_TTL`    | `24h`                           | Idle unfinished uploads are aborted after this |
+| `AUDIO_URL_TTL` | `15m`                           | Lifetime of the player's download link |
+| `ASR_AUDIO_URL_TTL` | `2h`                        | Lifetime of the link given to ASR    |
+| `UPLOAD_PART_URL_TTL` | `1h`                      | Lifetime of a part's upload link     |
 | `HF_TOKEN`      |                                 | Hugging Face token for pyannote      |
 | `GIGAAM_MODEL`  | `v3_e2e_rnnt`                   | GigaAM checkpoint                    |
 | `DIAR_SPEAKERS` | `2`                             | Expected speakers; `auto` to detect  |

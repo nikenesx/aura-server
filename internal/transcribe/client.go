@@ -1,6 +1,7 @@
 package transcribe
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -61,16 +62,19 @@ func (c *Client) probe(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// Transcribe streams the recording to the ASR service. An unreachable or busy
-// service returns jobs.ErrBusy, so the worker waits for it instead of failing
-// the appointment while ASR restarts.
-func (c *Client) Transcribe(ctx context.Context, filename string, body io.Reader) (jobs.Result, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/transcribe", body)
+// Transcribe asks the ASR service to download the recording from audioURL and
+// transcribe it. An unreachable or busy service returns jobs.ErrBusy, so the
+// worker waits for it instead of failing the appointment while ASR restarts.
+func (c *Client) Transcribe(ctx context.Context, filename, audioURL string) (jobs.Result, error) {
+	payload, err := json.Marshal(map[string]string{"audio_url": audioURL, "filename": filename})
+	if err != nil {
+		return jobs.Result{}, fmt.Errorf("encode request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/transcribe", bytes.NewReader(payload))
 	if err != nil {
 		return jobs.Result{}, fmt.Errorf("create request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	req.Header.Set("X-Filename", filename)
+	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -81,19 +85,20 @@ func (c *Client) Transcribe(ctx context.Context, filename string, body io.Reader
 	}
 	defer resp.Body.Close()
 
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
 		return jobs.Result{}, fmt.Errorf("read asr response: %w", err)
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return jobs.Result{}, fmt.Errorf("%w: %s", jobs.ErrBusy, asrDetail(payload))
+	// 503: the model is still loading or S3 hiccuped while ASR downloaded the file.
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+		return jobs.Result{}, fmt.Errorf("%w: %s", jobs.ErrBusy, asrDetail(answer))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return jobs.Result{}, fmt.Errorf("asr status %d: %s", resp.StatusCode, asrDetail(payload))
+		return jobs.Result{}, fmt.Errorf("asr status %d: %s", resp.StatusCode, asrDetail(answer))
 	}
 
 	var result jobs.Result
-	if err := json.Unmarshal(payload, &result); err != nil {
+	if err := json.Unmarshal(answer, &result); err != nil {
 		return jobs.Result{}, fmt.Errorf("decode asr response: %w", err)
 	}
 	if result.Phrases == nil {

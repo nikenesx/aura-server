@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +27,7 @@ import (
 
 type fakeRunner struct{}
 
-func (fakeRunner) Transcribe(context.Context, string, io.Reader) (jobs.Result, error) {
+func (fakeRunner) Transcribe(context.Context, string, string) (jobs.Result, error) {
 	return jobs.Result{
 		Text:     "Здравствуйте. Кошку зовут Муся.",
 		Phrases:  []jobs.Phrase{{Text: "Здравствуйте.", Speaker: "speaker_0"}, {Text: "Кошку зовут Муся.", Speaker: "speaker_1"}},
@@ -49,6 +50,7 @@ type api struct {
 	t   *testing.T
 	url string
 	db  *store.DB
+	mem *audio.Memory
 }
 
 func newAPI(t *testing.T, maxUpload int64) *api {
@@ -61,10 +63,7 @@ func newAPI(t *testing.T, maxUpload int64) *api {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	rec, err := audio.NewDisk(filepath.Join(dir, "audio"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	rec := audio.NewMemory()
 	authService, err := auth.NewService(db, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -80,10 +79,12 @@ func newAPI(t *testing.T, maxUpload int64) *api {
 	}
 	h := appointments.NewHandler(db, rec, worker)
 	h.MaxUpload = maxUpload
+	// Tiny parts keep the multipart tests short.
+	h.PartSize = 4
 
 	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h))
 	t.Cleanup(srv.Close)
-	return &api{t: t, url: srv.URL, db: db}
+	return &api{t: t, url: srv.URL, db: db, mem: rec}
 }
 
 func (a *api) do(method, path, token string, body io.Reader, header map[string]string) (*http.Response, []byte) {
@@ -98,7 +99,9 @@ func (a *api) do(method, path, token string, body io.Reader, header map[string]s
 	for k, v := range header {
 		req.Header.Set(k, v)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// Redirects are part of the contract here (audio is a 302 to S3): do not follow them.
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
 	if err != nil {
 		a.t.Fatal(err)
 	}
@@ -207,10 +210,13 @@ func TestAppointmentFlow(t *testing.T) {
 		t.Fatalf("list: %s", data)
 	}
 
-	// The player seeks with Range requests.
-	resp, data = a.do(http.MethodGet, "/v1/appointments/"+created.ID+"/audio", token, nil, map[string]string{"Range": "bytes=0-3"})
-	if resp.StatusCode != http.StatusPartialContent || string(data) != "RIFF" || resp.Header.Get("Content-Type") != "audio/mp4" {
-		t.Fatalf("audio range: %d %q %s", resp.StatusCode, data, resp.Header.Get("Content-Type"))
+	// The player is sent to S3, which answers Range requests itself.
+	resp, _ = a.do(http.MethodGet, "/v1/appointments/"+created.ID+"/audio", token, nil, nil)
+	if want := "https://s3.test/appointments/" + created.ID + "/source.m4a"; resp.StatusCode != http.StatusFound || !strings.HasPrefix(resp.Header.Get("Location"), want) {
+		t.Fatalf("audio redirect: %d %s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if obj, ok := a.mem.Object(audio.Key(created.ID, ".m4a")); !ok || string(obj) != "RIFF-audio-bytes" {
+		t.Fatalf("legacy upload must land in S3: %q %v", obj, ok)
 	}
 
 	// The doctor edits the card; the edit sticks and re-renders the text.
@@ -283,6 +289,190 @@ func TestUploadLimits(t *testing.T) {
 	}
 	if _, data := a.do(http.MethodGet, "/v1/appointments", token, nil, nil); !strings.Contains(string(data), `"items":[]`) {
 		t.Fatalf("rejected uploads must leave nothing behind: %s", data)
+	}
+}
+
+// jsonDo sends v as JSON and decodes a JSON object answer into a map.
+func (a *api) jsonDo(method, path, token string, v any) (int, map[string]any) {
+	a.t.Helper()
+	var body io.Reader
+	if v != nil {
+		raw, _ := json.Marshal(v)
+		body = bytes.NewReader(raw)
+	}
+	resp, data := a.do(method, path, token, body, map[string]string{"Content-Type": "application/json"})
+	var out map[string]any
+	_ = json.Unmarshal(data, &out)
+	return resp.StatusCode, out
+}
+
+type startedUpload struct {
+	id       string
+	uploadID string
+}
+
+// startUpload begins a direct upload of a 10-byte m4a (3 parts of 4 bytes).
+func (a *api) startUpload(token string) startedUpload {
+	a.t.Helper()
+	code, out := a.jsonDo(http.MethodPost, "/v1/appointments", token, map[string]any{"filename": "visit.m4a", "size_bytes": 10})
+	if code != http.StatusCreated || out["part_count"] != 3.0 || out["part_size"] != 4.0 {
+		a.t.Fatalf("create upload: %d %v", code, out)
+	}
+	id := out["id"].(string)
+	row, err := a.db.Appointment(context.Background(), id, "")
+	if err != nil || row.Status != store.StatusUploading || row.UploadID == "" {
+		a.t.Fatalf("row: %+v %v", row, err)
+	}
+	return startedUpload{id: id, uploadID: row.UploadID}
+}
+
+func completeBody(etags ...string) map[string]any {
+	parts := make([]map[string]any, len(etags))
+	for i, e := range etags {
+		parts[i] = map[string]any{"part_number": i + 1, "etag": e}
+	}
+	return map[string]any{"parts": parts}
+}
+
+func TestDirectUploadFlow(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	token, _ := a.login("admin", "1234")
+	up := a.startUpload(token)
+	base := "/v1/appointments/" + up.id
+
+	// An unfinished upload stays out of the history and has no audio yet.
+	if _, data := a.do(http.MethodGet, "/v1/appointments", token, nil, nil); !strings.Contains(string(data), `"items":[]`) {
+		t.Fatalf("uploading appointments must be hidden: %s", data)
+	}
+	if resp, _ := a.do(http.MethodGet, base+"/audio", token, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("audio before upload: %d", resp.StatusCode)
+	}
+
+	code, out := a.jsonDo(http.MethodPost, base+"/upload/parts", token, map[string]any{"part_numbers": []int{1, 2, 3}})
+	urls, _ := out["urls"].([]any)
+	if code != http.StatusOK || len(urls) != 3 || out["expires_at"] == nil {
+		t.Fatalf("parts: %d %v", code, out)
+	}
+
+	e1 := a.mem.PutPart(up.uploadID, 1, []byte("0123"))
+	e2 := a.mem.PutPart(up.uploadID, 2, []byte("4567"))
+	// Resuming: S3 reports what it already has.
+	code, out = a.jsonDo(http.MethodGet, base+"/upload", token, nil)
+	if got, _ := out["parts"].([]any); code != http.StatusOK || len(got) != 2 || out["part_count"] != 3.0 {
+		t.Fatalf("state: %d %v", code, out)
+	}
+	e3 := a.mem.PutPart(up.uploadID, 3, []byte("89"))
+
+	if code, out = a.jsonDo(http.MethodPost, base+"/upload/complete", token, completeBody(e1, e2, e3)); code != http.StatusAccepted {
+		t.Fatalf("complete: %d %v", code, out)
+	}
+	// A retry after a lost answer is harmless.
+	if code, _ = a.jsonDo(http.MethodPost, base+"/upload/complete", token, completeBody(e1, e2, e3)); code != http.StatusAccepted {
+		t.Fatalf("second complete: %d", code)
+	}
+
+	got := a.waitDone(token, up.id)
+	if got["filename"] != "visit.m4a" {
+		t.Fatalf("detail: %v", got)
+	}
+	if obj, ok := a.mem.Object(audio.Key(up.id, ".m4a")); !ok || string(obj) != "0123456789" {
+		t.Fatalf("object: %q %v", obj, ok)
+	}
+	if resp, _ := a.do(http.MethodGet, base+"/audio", token, nil, nil); resp.StatusCode != http.StatusFound {
+		t.Fatalf("audio after upload: %d", resp.StatusCode)
+	}
+	// Once queued, the upload endpoints say so.
+	if code, _ = a.jsonDo(http.MethodGet, base+"/upload", token, nil); code != http.StatusConflict {
+		t.Fatalf("state after complete: %d", code)
+	}
+	if code, _ = a.jsonDo(http.MethodDelete, base+"/upload", token, nil); code != http.StatusConflict {
+		t.Fatalf("cancel after complete: %d", code)
+	}
+}
+
+func TestUploadSizeMismatchIsRejected(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	token, _ := a.login("admin", "1234")
+	up := a.startUpload(token)
+	e1 := a.mem.PutPart(up.uploadID, 1, []byte("0123"))
+	e2 := a.mem.PutPart(up.uploadID, 2, []byte("4567"))
+	e3 := a.mem.PutPart(up.uploadID, 3, []byte("8")) // one byte short of the declared 10
+
+	code, _ := a.jsonDo(http.MethodPost, "/v1/appointments/"+up.id+"/upload/complete", token, completeBody(e1, e2, e3))
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("size mismatch: %d", code)
+	}
+	if _, ok := a.mem.Object(audio.Key(up.id, ".m4a")); ok {
+		t.Fatal("a mismatching object must be deleted")
+	}
+	if _, err := a.db.Appointment(context.Background(), up.id, ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the row must be gone: %v", err)
+	}
+}
+
+func TestUploadCancel(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	token, _ := a.login("admin", "1234")
+	up := a.startUpload(token)
+	if code, _ := a.jsonDo(http.MethodDelete, "/v1/appointments/"+up.id+"/upload", token, nil); code != http.StatusNoContent {
+		t.Fatalf("cancel: %d", code)
+	}
+	if a.mem.OpenUploads() != 0 {
+		t.Fatal("the S3 upload must be aborted")
+	}
+	if resp, _ := a.do(http.MethodGet, "/v1/appointments/"+up.id, token, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cancelled appointment: %d", resp.StatusCode)
+	}
+}
+
+func TestUploadValidation(t *testing.T) {
+	a := newAPI(t, 100)
+	token, _ := a.login("admin", "1234")
+	for name, c := range map[string]struct {
+		body map[string]any
+		want int
+	}{
+		"bad extension": {map[string]any{"filename": "notes.txt", "size_bytes": 10}, http.StatusBadRequest},
+		"no size":       {map[string]any{"filename": "a.wav", "size_bytes": 0}, http.StatusBadRequest},
+		"too large":     {map[string]any{"filename": "a.wav", "size_bytes": 101}, http.StatusRequestEntityTooLarge},
+	} {
+		if code, _ := a.jsonDo(http.MethodPost, "/v1/appointments", token, c.body); code != c.want {
+			t.Errorf("%s: got %d, want %d", name, code, c.want)
+		}
+	}
+	if a.mem.OpenUploads() != 0 {
+		t.Fatal("rejected requests must not open S3 uploads")
+	}
+
+	b := newAPI(t, 1<<20)
+	token, _ = b.login("admin", "1234")
+	up := b.startUpload(token)
+	base := "/v1/appointments/" + up.id
+	if code, _ := b.jsonDo(http.MethodPost, base+"/upload/parts", token, map[string]any{"part_numbers": []int{4}}); code != http.StatusBadRequest {
+		t.Fatalf("part out of range: %d", code)
+	}
+	if code, _ := b.jsonDo(http.MethodPost, base+"/upload/parts", token, map[string]any{"part_numbers": []int{}}); code != http.StatusBadRequest {
+		t.Fatalf("no parts: %d", code)
+	}
+	if code, _ := b.jsonDo(http.MethodPost, base+"/upload/complete", token, completeBody(`"e1"`)); code != http.StatusBadRequest {
+		t.Fatalf("missing parts: %d", code)
+	}
+}
+
+func TestUploadBelongsToItsDoctor(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	admin, _ := a.login("admin", "1234")
+	up := a.startUpload(admin)
+	_ = a.db.CreateUser(context.Background(), store.User{ID: "u2", Username: "vet2", PasswordHash: mustHash(t, "pw"), DisplayName: "vet2", CreatedAt: time.Now()})
+	other, _ := a.login("vet2", "pw")
+	base := "/v1/appointments/" + up.id
+	for method, path := range map[string]string{http.MethodGet: "/upload", http.MethodDelete: "/upload", http.MethodPost: "/upload/parts"} {
+		if code, _ := a.jsonDo(method, base+path, other, map[string]any{"part_numbers": []int{1}}); code != http.StatusNotFound {
+			t.Errorf("%s %s by another doctor: %d", method, path, code)
+		}
+	}
+	if code, _ := a.jsonDo(http.MethodPost, base+"/upload/complete", other, completeBody(`"e1"`, `"e2"`, `"e3"`)); code != http.StatusNotFound {
+		t.Errorf("complete by another doctor: %d", code)
 	}
 }
 

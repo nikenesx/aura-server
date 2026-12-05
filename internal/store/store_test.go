@@ -172,3 +172,59 @@ func TestResetInterrupted(t *testing.T) {
 		t.Fatalf("after reset: %+v", a)
 	}
 }
+
+func TestUploadLifecycle(t *testing.T) {
+	db := openTest(t)
+	ctx := context.Background()
+	addUser(t, db, "u1")
+	addUser(t, db, "u2")
+	old := time.Now().Add(-48 * time.Hour)
+	up := Appointment{ID: "up1", UserID: "u1", CreatedAt: old, Filename: "x.m4a", AudioKey: "k", AudioBytes: 10,
+		Status: StatusUploading, UploadID: "s3-upload", ContentType: "audio/mp4"}
+	if err := db.CreateAppointment(ctx, up); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.CreateAppointment(ctx, Appointment{ID: "q1", UserID: "u1", CreatedAt: time.Now(), Filename: "y", AudioKey: "y"})
+
+	got, err := db.Appointment(ctx, "up1", "u1")
+	if err != nil || got.Status != StatusUploading || got.UploadID != "s3-upload" || got.ContentType != "audio/mp4" {
+		t.Fatalf("uploading row: %v %+v", err, got)
+	}
+	// History and the worker never see an unfinished upload.
+	if page, _ := db.ListAppointments(ctx, "u1", time.Time{}, 10); len(page) != 1 || page[0].ID != "q1" {
+		t.Fatalf("history: %+v", page)
+	}
+	if next, err := db.Next(ctx, StatusQueued); err != nil || next.ID != "q1" {
+		t.Fatalf("worker queue: %v %+v", err, next)
+	}
+
+	// Only the idle ones are stale; touching revives it.
+	if stale, _ := db.StaleUploads(ctx, time.Now().Add(-time.Hour)); len(stale) != 1 || stale[0].UploadID != "s3-upload" {
+		t.Fatalf("stale: %+v", stale)
+	}
+	if err := db.TouchUpload(ctx, "up1", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if stale, _ := db.StaleUploads(ctx, time.Now().Add(-time.Hour)); len(stale) != 0 {
+		t.Fatalf("touched upload is not stale: %+v", stale)
+	}
+
+	// Another doctor can neither finish nor delete it.
+	if err := db.FinishUpload(ctx, "up1", "u2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("finish by another doctor: %v", err)
+	}
+	if err := db.DeleteUploading(ctx, "up1", "u2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete by another doctor: %v", err)
+	}
+	if err := db.FinishUpload(ctx, "up1", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = db.Appointment(ctx, "up1", "u1")
+	if got.Status != StatusQueued || got.UploadID != "" {
+		t.Fatalf("after finish: %+v", got)
+	}
+	// Finished uploads cannot be deleted as "uploading" any more.
+	if err := db.DeleteUploading(ctx, "up1", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete after finish: %v", err)
+	}
+}

@@ -15,6 +15,9 @@ const (
 	defaultLLMTimeout           = 5 * time.Minute
 	defaultSessionTTL           = 30 * 24 * time.Hour
 	defaultUploadTimeout        = 30 * time.Minute
+	defaultPartSize       int64 = 16 << 20
+	// S3 refuses multipart parts under 5 MiB (except the last one).
+	minPartSize int64 = 5 << 20
 )
 
 type Config struct {
@@ -31,11 +34,27 @@ type Config struct {
 	LLMModel   string
 	LLMTimeout time.Duration
 
-	// DataDir holds the SQLite database and the recordings unless DBPath or
-	// AudioDir point elsewhere.
-	DataDir  string
-	DBPath   string
-	AudioDir string
+	// DataDir holds the SQLite database unless DBPath points elsewhere.
+	DataDir string
+	DBPath  string
+
+	// Recordings live in S3. Prefix keeps environments apart in one bucket.
+	S3Endpoint  string
+	S3Region    string
+	S3Bucket    string
+	S3AccessKey string
+	S3SecretKey string
+	S3Prefix    string
+	S3PathStyle bool
+
+	// UploadPartSize is the size of one multipart piece the desktop app sends.
+	UploadPartSize int64
+	// UploadTTL is how long an unfinished upload may sit idle before it is aborted.
+	UploadTTL time.Duration
+	// Lifetimes of presigned URLs.
+	UploadPartURLTTL time.Duration
+	AudioURLTTL      time.Duration
+	ASRAudioURLTTL   time.Duration
 
 	SessionTTL time.Duration
 	// The bootstrap account is created only when there are no users yet.
@@ -52,11 +71,38 @@ func Load() (Config, error) {
 		LLMURL:            strings.TrimRight(os.Getenv("LLM_URL"), "/"),
 		LLMModel:          envOrDefault("LLM_MODEL", "t-lite"),
 		DataDir:           envOrDefault("DATA_DIR", "data"),
+		S3Endpoint:        strings.TrimRight(os.Getenv("S3_ENDPOINT"), "/"),
+		S3Region:          envOrDefault("S3_REGION", "ru-1"),
+		S3Bucket:          os.Getenv("S3_BUCKET"),
+		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),
+		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
+		S3Prefix:          os.Getenv("S3_PREFIX"),
+		S3PathStyle:       true,
+		UploadPartSize:    defaultPartSize,
 		BootstrapUser:     envOrDefault("AUTH_BOOTSTRAP_USER", "admin"),
 		BootstrapPassword: envOrDefault("AUTH_BOOTSTRAP_PASSWORD", "1234"),
 	}
 	cfg.DBPath = envOrDefault("DB_PATH", filepath.Join(cfg.DataDir, "aura.db"))
-	cfg.AudioDir = envOrDefault("AUDIO_DIR", filepath.Join(cfg.DataDir, "audio"))
+	if cfg.S3Prefix != "" && !strings.HasSuffix(cfg.S3Prefix, "/") {
+		cfg.S3Prefix += "/"
+	}
+	if raw := os.Getenv("S3_PATH_STYLE"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("S3_PATH_STYLE must be true or false")
+		}
+		cfg.S3PathStyle = v
+	}
+	for _, r := range []struct{ env, val string }{
+		{"S3_ENDPOINT", cfg.S3Endpoint},
+		{"S3_BUCKET", cfg.S3Bucket},
+		{"S3_ACCESS_KEY", cfg.S3AccessKey},
+		{"S3_SECRET_KEY", cfg.S3SecretKey},
+	} {
+		if r.val == "" {
+			return Config{}, fmt.Errorf("%s must not be empty", r.env)
+		}
+	}
 
 	if cfg.HTTPAddr == "" {
 		return Config{}, fmt.Errorf("HTTP_ADDR must not be empty")
@@ -76,6 +122,14 @@ func Load() (Config, error) {
 		cfg.MaxUploadBytes = n
 	}
 
+	if raw := os.Getenv("UPLOAD_PART_SIZE"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < minPartSize {
+			return Config{}, fmt.Errorf("UPLOAD_PART_SIZE must be an integer of at least %d", minPartSize)
+		}
+		cfg.UploadPartSize = n
+	}
+
 	durations := []struct {
 		env string
 		dst *time.Duration
@@ -85,6 +139,10 @@ func Load() (Config, error) {
 		{"LLM_TIMEOUT", &cfg.LLMTimeout, defaultLLMTimeout},
 		{"SESSION_TTL", &cfg.SessionTTL, defaultSessionTTL},
 		{"UPLOAD_TIMEOUT", &cfg.UploadTimeout, defaultUploadTimeout},
+		{"UPLOAD_TTL", &cfg.UploadTTL, 24 * time.Hour},
+		{"UPLOAD_PART_URL_TTL", &cfg.UploadPartURLTTL, time.Hour},
+		{"AUDIO_URL_TTL", &cfg.AudioURLTTL, 15 * time.Minute},
+		{"ASR_AUDIO_URL_TTL", &cfg.ASRAudioURLTTL, 2 * time.Hour},
 	}
 	for _, d := range durations {
 		*d.dst = d.def
