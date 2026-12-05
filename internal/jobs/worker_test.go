@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"path/filepath"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,7 +12,10 @@ import (
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/store"
+	"github.com/nikenesx/aura-server/internal/store/storetest"
 )
+
+func TestMain(m *testing.M) { os.Exit(storetest.Run(m)) }
 
 type fakeRunner struct {
 	busy  int32
@@ -67,36 +70,36 @@ func (f *fakeCards) Make(_ context.Context, lines []card.Line, roles map[string]
 }
 
 type env struct {
-	db  *store.DB
-	rec *audio.Memory
+	db       *store.DB
+	rec      *audio.Memory
+	user     store.User
+	clinicID string
 }
 
 func newEnv(t *testing.T) env {
 	t.Helper()
-	dir := t.TempDir()
-	db, err := store.Open(context.Background(), filepath.Join(dir, "test.db"))
+	e := storetest.New(t)
+	return env{db: e.DB, rec: audio.NewMemory(), user: e.AddUser(t, "vet1"), clinicID: e.Clinic.ID}
+}
+
+// addRecording queues a recording and returns the appointment's id.
+func (e env) addRecording(t *testing.T) string {
+	t.Helper()
+	id := store.NewID()
+	err := e.db.CreateAppointment(context.Background(), store.Appointment{
+		ID: id, ClinicID: e.clinicID, UserID: e.user.ID, CreatedAt: time.Now(), Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	rec := audio.NewMemory()
-	if err := db.CreateUser(context.Background(), store.User{ID: "u1", Username: "u1", PasswordHash: "x", DisplayName: "u1", CreatedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	return env{db: db, rec: rec}
-}
-
-func (e env) addRecording(t *testing.T, id string) {
-	t.Helper()
-	if err := e.db.CreateAppointment(context.Background(), store.Appointment{ID: id, UserID: "u1", CreatedAt: time.Now(), Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9}); err != nil {
-		t.Fatal(err)
-	}
+	return id
 }
 
 func newTestWorker(e env, runner Runner) *Worker {
 	w := NewWorker(e.db, e.rec, runner)
 	w.busyMinDelay, w.busyMaxDelay = time.Millisecond, 2*time.Millisecond
 	w.idlePoll, w.errorPause, w.progressEvery = 10*time.Millisecond, 10*time.Millisecond, 5*time.Millisecond
+	w.lockRetry, w.lockCheck = 20*time.Millisecond, 20*time.Millisecond
 	return w
 }
 
@@ -118,7 +121,7 @@ func waitFor(t *testing.T, db *store.DB, id string, check func(store.Appointment
 
 func TestPipelineMakesTranscriptThenCard(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	runner, cards := &fakeRunner{}, &fakeCards{}
 	w := newTestWorker(e, runner)
 	w.EnableCards(cards)
@@ -128,21 +131,21 @@ func TestPipelineMakesTranscriptThenCard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
-	if runner.body.Load() != "https://s3.test/a1.wav?signature=x" {
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if runner.body.Load() != "https://s3.test/"+id+".wav?signature=x" {
 		t.Fatalf("runner got %q", runner.body.Load())
 	}
 	var tr Result
 	if err := json.Unmarshal(a.Transcript, &tr); err != nil || len(tr.Phrases) != 2 || tr.Waveform != nil {
 		t.Fatalf("transcript should hold phrases only: %v %s", err, a.Transcript)
 	}
-	if a.DurationSec != 61.5 || string(a.Waveform) != "[0.1,0.9]" || a.Progress != 100 || a.Card == nil || a.CardError != "" {
+	if a.DurationSec != 61.5 || !sameJSON(a.Waveform, `[0.1,0.9]`) || a.Progress != 100 || a.Card == nil || a.CardError != "" {
 		t.Fatalf("done: %+v", a)
 	}
 	if lines := cards.lines.Load().([]card.Line); len(lines) != 2 || lines[1].Speaker != "speaker_1" {
 		t.Fatalf("card lines: %+v", lines)
 	}
-	if string(a.Roles) != `{"speaker_0":"doctor","speaker_1":"owner"}` {
+	if !sameJSON(a.Roles, `{"speaker_0":"doctor","speaker_1":"owner"}`) {
 		t.Fatalf("roles not stored: %s", a.Roles)
 	}
 	if roles := cards.roles.Load().(map[string]string); roles["speaker_0"] != card.RoleDoctor {
@@ -159,20 +162,20 @@ func TestNewWorkWakesTheWorker(t *testing.T) {
 	_ = w.Start(ctx)
 	time.Sleep(20 * time.Millisecond)
 
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	w.Notify()
-	waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 }
 
 func TestCardsDisabledKeepsTranscript(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	w := newTestWorker(e, &fakeRunner{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_ = w.Start(ctx)
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	if a.Transcript == nil || a.Card != nil || a.CardError != CardsDisabled {
 		t.Fatalf("%+v", a)
 	}
@@ -180,14 +183,14 @@ func TestCardsDisabledKeepsTranscript(t *testing.T) {
 
 func TestCardFailureKeepsTranscript(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	w := newTestWorker(e, &fakeRunner{})
 	w.EnableCards(&fakeCards{err: errors.New("llm down")})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_ = w.Start(ctx)
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	if a.Transcript == nil || a.CardError != "llm down" {
 		t.Fatalf("%+v", a)
 	}
@@ -195,13 +198,13 @@ func TestCardFailureKeepsTranscript(t *testing.T) {
 
 func TestASRFailureFailsAppointment(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	w := newTestWorker(e, &fakeRunner{err: errors.New("bad audio")})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_ = w.Start(ctx)
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusFailed })
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusFailed })
 	if a.Error != "bad audio" {
 		t.Fatalf("%+v", a)
 	}
@@ -209,16 +212,16 @@ func TestASRFailureFailsAppointment(t *testing.T) {
 
 func TestBusyRunnerIsRetriedWithFreshBody(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	runner := &fakeRunner{busy: 3}
 	w := newTestWorker(e, runner)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_ = w.Start(ctx)
 
-	waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	// Every attempt must send the whole file, not what a failed one left unread.
-	if runner.calls.Load() != 4 || runner.body.Load() != "https://s3.test/a1.wav?signature=x" {
+	if runner.calls.Load() != 4 || runner.body.Load() != "https://s3.test/"+id+".wav?signature=x" {
 		t.Fatalf("calls=%d body=%q", runner.calls.Load(), runner.body.Load())
 	}
 }
@@ -226,12 +229,12 @@ func TestBusyRunnerIsRetriedWithFreshBody(t *testing.T) {
 func TestRestartResumesInterruptedWork(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	e.addRecording(t, "cut")
-	_ = e.db.SetStatus(ctx, "cut", store.StatusTranscribing, 20)
+	cut := e.addRecording(t)
+	_ = e.db.SetStatus(ctx, cut, store.StatusTranscribing, 20)
 
-	e.addRecording(t, "card")
-	_ = e.db.SaveTranscript(ctx, "card", json.RawMessage(`{"text":"x","phrases":[{"text":"x","speaker":"speaker_0"}]}`), nil, 1)
-	_ = e.db.SetStatus(ctx, "card", store.StatusWritingCard, 50)
+	cardID := e.addRecording(t)
+	_ = e.db.SaveTranscript(ctx, cardID, json.RawMessage(`{"text":"x","phrases":[{"text":"x","speaker":"speaker_0"}]}`), nil, 1)
+	_ = e.db.SetStatus(ctx, cardID, store.StatusWritingCard, 50)
 
 	w := newTestWorker(e, &fakeRunner{})
 	w.EnableCards(&fakeCards{})
@@ -239,7 +242,7 @@ func TestRestartResumesInterruptedWork(t *testing.T) {
 	defer cancel()
 	_ = w.Start(runCtx)
 
-	for _, id := range []string{"cut", "card"} {
+	for _, id := range []string{cut, cardID} {
 		a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 		if a.Card == nil {
 			t.Fatalf("%s: no card after resume", id)
@@ -249,7 +252,7 @@ func TestRestartResumesInterruptedWork(t *testing.T) {
 
 func TestRolesFailureStillMakesCard(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	cards := &fakeCards{rolesErr: errors.New("llm hiccup")}
 	w := newTestWorker(e, &fakeRunner{})
 	w.EnableCards(cards)
@@ -257,7 +260,7 @@ func TestRolesFailureStillMakesCard(t *testing.T) {
 	defer cancel()
 	_ = w.Start(ctx)
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	if a.Card == nil || a.Roles != nil {
 		t.Fatalf("%+v", a)
 	}
@@ -283,7 +286,7 @@ func (p *progressRunner) Progress(context.Context) (float64, bool, error) {
 
 func TestProgressFollowsStages(t *testing.T) {
 	e := newEnv(t)
-	e.addRecording(t, "a1")
+	id := e.addRecording(t)
 	runner := &progressRunner{release: make(chan struct{})}
 	cards := &fakeCards{progress: []float64{0.2, 0.6, 0.6, 0.95}}
 	w := newTestWorker(e, runner)
@@ -294,12 +297,60 @@ func TestProgressFollowsStages(t *testing.T) {
 
 	// Half way through ASR is half way between its milestones.
 	mid := (ProgressTranscribing + ProgressTranscribed) / 2
-	waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Progress >= mid-1 && a.Status == store.StatusTranscribing })
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Progress >= mid-1 && a.Status == store.StatusTranscribing })
 	close(runner.release)
 
-	a := waitFor(t, e.db, "a1", func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 	if a.Progress != 100 {
 		t.Fatalf("done must be 100: %d", a.Progress)
+	}
+}
+
+// sameJSON reports whether got is the JSON document want, ignoring the
+// whitespace and key order jsonb normalizes.
+func sameJSON(got json.RawMessage, want string) bool {
+	var a, b any
+	if json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil {
+		return false
+	}
+	ga, _ := json.Marshal(a)
+	gb, _ := json.Marshal(b)
+	return string(ga) == string(gb)
+}
+
+// Two API processes overlap during a deploy: only the one holding the lock may work the queue.
+func TestOnlyTheLockHolderWorks(t *testing.T) {
+	e := newEnv(t)
+	first, second := &fakeRunner{}, &fakeRunner{}
+	w1, w2 := newTestWorker(e, first), newTestWorker(e, second)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+
+	_ = w1.Start(ctx1)
+	// Wait until w1 really holds the lock before the second one tries.
+	one := e.addRecording(t)
+	w1.Notify()
+	waitFor(t, e.db, one, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	_ = w2.Start(ctx2)
+
+	two := e.addRecording(t)
+	w1.Notify()
+	w2.Notify()
+	waitFor(t, e.db, two, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if second.calls.Load() != 0 {
+		t.Fatalf("the worker without the lock must not take jobs, it took %d", second.calls.Load())
+	}
+
+	// When the holder stops, the other takes over.
+	cancel1()
+	w1.Wait()
+	three := e.addRecording(t)
+	w2.Notify()
+	waitFor(t, e.db, three, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if second.calls.Load() != 1 {
+		t.Fatalf("the second worker must take over: %d calls", second.calls.Load())
 	}
 }
 

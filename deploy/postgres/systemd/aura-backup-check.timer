@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Aura PostgreSQL backup check
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

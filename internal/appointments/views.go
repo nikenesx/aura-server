@@ -74,34 +74,8 @@ func summary(a store.Appointment) summaryView {
 		Error:       a.Error,
 		CardError:   a.CardError,
 	}
-	fields := cardFields(a.Card)
-	v.PetName, v.Species = fields["pet_name"], fields["species"]
-	v.OwnerName, v.Diagnosis = fields["owner_name"], fields["diagnosis"]
+	v.PetName, v.Species, v.OwnerName, v.Diagnosis = a.PetName, a.Species, a.OwnerName, a.Diagnosis
 	return v
-}
-
-// cardFields pulls plain field values out of a stored card by key.
-func cardFields(raw json.RawMessage) map[string]string {
-	var c struct {
-		Sections []struct {
-			Fields []struct {
-				Key   string  `json:"key"`
-				Value *string `json:"value"`
-			} `json:"fields"`
-		} `json:"sections"`
-	}
-	out := map[string]string{}
-	if json.Unmarshal(raw, &c) != nil {
-		return out
-	}
-	for _, s := range c.Sections {
-		for _, f := range s.Fields {
-			if f.Value != nil {
-				out[f.Key] = *f.Value
-			}
-		}
-	}
-	return out
 }
 
 func orNull(v json.RawMessage) json.RawMessage {

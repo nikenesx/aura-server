@@ -1,0 +1,11 @@
+repo2-type = s3
+repo2-s3-endpoint = @S3_ENDPOINT@
+repo2-s3-region = @S3_REGION@
+repo2-s3-bucket = @S3_BUCKET@
+repo2-s3-uri-style = path
+repo2-s3-key = @S3_KEY@
+repo2-s3-key-secret = @S3_SECRET@
+repo2-path = /aura
+repo2-retention-full = 4
+repo2-cipher-type = aes-256-cbc
+repo2-cipher-pass = @CIPHER_PASS@

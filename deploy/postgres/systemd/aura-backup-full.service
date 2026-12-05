@@ -1,0 +1,9 @@
+[Unit]
+Description=Aura PostgreSQL full backup (pgBackRest)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aura-backup.sh full
+Nice=10
+IOSchedulingClass=idle

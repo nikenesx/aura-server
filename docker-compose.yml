@@ -81,6 +81,48 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # PostgreSQL 18 (newest major that has a .1 release; see README "Database").
+  # Local development only: production runs PostgreSQL on the VPS, see deploy/postgres.
+  db:
+    image: postgres:18-bookworm
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_min_duration_statement=500ms
+    volumes:
+      # PostgreSQL 18 images keep the data directory under /var/lib/postgresql.
+      - pg-data:/var/lib/postgresql
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
+      - ./deploy/postgres/roles.sql:/opt/aura/roles.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      # Over TCP: the temporary server of the init phase listens on the socket only.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d aura"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # One-off: applies the migrations as the schema owner, then exits.
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: aura-api:local
+    entrypoint: ["/migrate"]
+    command: ["up"]
+    environment:
+      DATABASE_MIGRATE_URL: postgres://aura_migrator:dev@db:5432/aura?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build:
       context: .
@@ -93,18 +135,19 @@ services:
       ASR_URL: http://asr:8090
       # The API does not wait for the LLM: cards queue until it is up.
       LLM_URL: http://llm:8000
-      DATA_DIR: /data
-    volumes:
-      # SQLite only: recordings are in S3. Losing it loses every doctor's history.
-      - api-data:/data
+      DATABASE_URL: postgres://aura_app:dev@db:5432/aura?sslmode=disable
     ports:
       - "8080:8080"
     init: true
     depends_on:
       asr:
         condition: service_healthy
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
   model-cache:
-  api-data:
+  pg-data:

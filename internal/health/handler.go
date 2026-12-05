@@ -9,6 +9,9 @@ import (
 )
 
 type Handler struct {
+	// DBOK checks the database. Without it the API cannot do anything, so a
+	// failing check makes /health answer 503. Nil means it is not checked.
+	DBOK  func(context.Context) bool
 	ASROK func(context.Context) bool
 	// LLMOK is nil when no LLM is configured.
 	LLMOK func(context.Context) bool
@@ -18,20 +21,28 @@ type Handler struct {
 
 type response struct {
 	Status string `json:"status"`
+	DB     string `json:"db"`
 	ASR    string `json:"asr"`
 	LLM    string `json:"llm"`
 	S3     string `json:"s3"`
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(response{
+	resp := response{
 		Status: "ok",
+		DB:     probe(r.Context(), h.DBOK, "unchecked"),
 		ASR:    probe(r.Context(), h.ASROK, "unavailable"),
 		LLM:    probe(r.Context(), h.LLMOK, "disabled"),
 		S3:     probe(r.Context(), h.S3OK, "unavailable"),
-	})
+	}
+	code := http.StatusOK
+	if resp.DB == "unavailable" {
+		resp.Status = "unavailable"
+		code = http.StatusServiceUnavailable
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func probe(ctx context.Context, ok func(context.Context) bool, missing string) string {

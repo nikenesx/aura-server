@@ -104,6 +104,30 @@ function Start-LocalLlm {
     }
 }
 
+# Starts the local PostgreSQL (docker compose, service "db") and applies the migrations.
+function Start-LocalDb {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        throw "Docker is not installed. The API needs PostgreSQL: install Docker Desktop, or point DATABASE_URL at your own server."
+    }
+    docker info 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Docker is not running. Start Docker Desktop and wait until it is ready." }
+
+    Set-Location $script:RepoRoot
+    Write-Host "starting PostgreSQL in Docker"
+    docker compose up -d --wait db
+    if ($LASTEXITCODE -ne 0) { throw "docker compose up db failed" }
+
+    if (-not $env:DATABASE_URL) {
+        $env:DATABASE_URL = "postgres://aura_app:dev@127.0.0.1:5432/aura?sslmode=disable"
+    }
+    if (-not $env:DATABASE_MIGRATE_URL) {
+        $env:DATABASE_MIGRATE_URL = "postgres://aura_migrator:dev@127.0.0.1:5432/aura?sslmode=disable"
+    }
+    Write-Host "applying migrations"
+    go run ./cmd/migrate up
+    if ($LASTEXITCODE -ne 0) { throw "migrate up failed" }
+}
+
 function Stop-LocalLlm {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { return }
     docker info 2>$null | Out-Null

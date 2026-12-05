@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Runs on the VPS after sources have been synced. Builds the binary and
-# restarts systemd. Invoked by scripts/deploy.sh; can also be run by hand:
+# Runs on the VPS after sources have been synced. Builds the binaries, applies
+# the database migrations and restarts systemd. Invoked by scripts/deploy.sh; can
+# also be run by hand:
 #   sudo bash /opt/aura-server/deploy/update.sh
+#
+# A failed backup or migration stops the deploy before the restart: the old
+# version keeps running against the old schema. SKIP_PRE_BACKUP=1 skips the
+# backup that precedes a migration (only for a database that holds nothing yet).
 
 APP_DIR="${APP_DIR:-/opt/aura-server}"
 APP_USER="${APP_USER:-aura}"
@@ -21,10 +26,41 @@ mkdir -p bin
 
 echo "==> go build"
 CGO_ENABLED=0 go build -trimpath -o bin/api ./cmd/api
+CGO_ENABLED=0 go build -trimpath -o bin/migrate ./cmd/migrate
+CGO_ENABLED=0 go build -trimpath -o bin/aura-admin ./cmd/aura-admin
 if id -u "${APP_USER}" >/dev/null 2>&1; then
-	chown "root:${APP_USER}" bin/api
+	chown "root:${APP_USER}" bin/api bin/migrate bin/aura-admin
 fi
-chmod 755 bin/api
+chmod 755 bin/api bin/migrate bin/aura-admin
+
+# `aura-admin ...` on the server: reads the API's .env and runs as the aura user (peer authentication).
+cat >/usr/local/bin/aura-admin <<WRAPPER
+#!/usr/bin/env bash
+set -a
+. "${APP_DIR}/.env"
+set +a
+exec runuser -u "${APP_USER}" -- "${APP_DIR}/bin/aura-admin" "\$@"
+WRAPPER
+chmod 755 /usr/local/bin/aura-admin
+
+if [[ ! -r /etc/aura/migrate.env ]]; then
+	echo "/etc/aura/migrate.env is missing. Run deploy/install.sh first." >&2
+	exit 1
+fi
+echo "==> Database migrations"
+set -a
+# shellcheck disable=SC1091
+. /etc/aura/migrate.env
+set +a
+if bin/migrate status | grep -q '^pending'; then
+	if [[ "${SKIP_PRE_BACKUP:-0}" != "1" ]]; then
+		echo "    pending migrations: taking an incremental backup first"
+		/usr/local/sbin/aura-backup.sh incr
+	fi
+	bin/migrate up
+else
+	echo "    schema is up to date"
+fi
 if [[ -f .env ]]; then
 	chmod 640 .env
 	if id -u "${APP_USER}" >/dev/null 2>&1; then

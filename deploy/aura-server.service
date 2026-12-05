@@ -1,7 +1,7 @@
 [Unit]
 Description=Aura API server
-After=network.target
-Wants=network-online.target
+After=network-online.target postgresql.service
+Wants=network-online.target postgresql.service
 
 [Service]
 Type=simple
@@ -13,10 +13,20 @@ ExecStart=/opt/aura-server/bin/api
 Restart=on-failure
 RestartSec=3
 
+# Hardening. Nothing is written to disk any more (the data is in PostgreSQL and S3),
+# so no ReadWritePaths are needed. The API reaches PostgreSQL through its unix socket.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

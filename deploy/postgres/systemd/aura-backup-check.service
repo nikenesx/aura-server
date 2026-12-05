@@ -1,0 +1,7 @@
+[Unit]
+Description=Aura PostgreSQL backup check
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aura-backup-check.sh

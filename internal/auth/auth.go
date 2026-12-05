@@ -9,9 +9,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,73 +24,168 @@ import (
 
 var ErrInvalidCredentials = errors.New("invalid username or password")
 
+// ErrInvalidInput is returned by CreateUser and SetPassword for input that
+// breaks the rules; the message says which.
+var ErrInvalidInput = errors.New("invalid input")
+
+const (
+	// BcryptCost is the work factor for new password hashes.
+	BcryptCost = 12
+	// MinPasswordLen and MaxPasswordLen are in bytes: bcrypt ignores everything past 72.
+	MinPasswordLen = 10
+	MaxPasswordLen = 72
+)
+
+var usernamePattern = regexp.MustCompile(`^[a-z0-9._-]{3,64}$`)
+
 type Users interface {
-	CountUsers(ctx context.Context) (int, error)
-	CreateUser(ctx context.Context, u store.User) error
 	UserByUsername(ctx context.Context, username string) (store.User, error)
-	CreateSession(ctx context.Context, tokenHash, userID string, created, expires time.Time) error
-	SessionUser(ctx context.Context, tokenHash string, now time.Time) (store.User, error)
-	DeleteSession(ctx context.Context, tokenHash string) error
+	CreateUser(ctx context.Context, u store.User) (store.User, error)
+	CreateSession(ctx context.Context, s store.Session) error
+	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (store.User, error)
+	TouchSession(ctx context.Context, tokenHash []byte) error
+	DeleteSession(ctx context.Context, tokenHash []byte) error
+	RecordLoginFailure(ctx context.Context, userID string) error
+	RecordLoginSuccess(ctx context.Context, userID string) error
+	SetPassword(ctx context.Context, userID, hash string) error
+	Audit(ctx context.Context, e store.Event) error
+}
+
+// Meta says where a request came from, for the session and the audit log.
+type Meta struct {
+	IP        string
+	UserAgent string
 }
 
 type Service struct {
 	users Users
 	ttl   time.Duration
-	// decoy is checked against when the username is unknown, so a wrong
-	// username takes as long as a wrong password and names cannot be probed.
+	cost  int
+	// decoy is checked against when the username is unknown, locked or switched
+	// off, so every refusal takes as long as a wrong password and names cannot be probed.
 	decoy []byte
 }
 
-func NewService(users Users, ttl time.Duration) (*Service, error) {
-	decoy, err := bcrypt.GenerateFromPassword([]byte(uuid.NewString()), bcrypt.DefaultCost)
+// Option tunes a Service.
+type Option func(*Service)
+
+// WithBcryptCost sets the work factor. Only tests lower it.
+func WithBcryptCost(cost int) Option {
+	return func(s *Service) { s.cost = cost }
+}
+
+func NewService(users Users, ttl time.Duration, opts ...Option) (*Service, error) {
+	s := &Service{users: users, ttl: ttl, cost: BcryptCost}
+	for _, o := range opts {
+		o(s)
+	}
+	decoy, err := bcrypt.GenerateFromPassword([]byte(uuid.NewString()), s.cost)
 	if err != nil {
 		return nil, err
 	}
-	return &Service{users: users, ttl: ttl, decoy: decoy}, nil
+	s.decoy = decoy
+	return s, nil
 }
 
-// Bootstrap creates the first account when there are none and reports
-// whether it did.
-func (s *Service) Bootstrap(ctx context.Context, username, password string) (bool, error) {
-	n, err := s.users.CountUsers(ctx)
-	if err != nil || n > 0 {
-		return false, err
-	}
-	_, err = s.CreateUser(ctx, username, password)
-	return err == nil, err
+// NewUser is what CreateUser needs.
+type NewUser struct {
+	ClinicID    string
+	Username    string
+	DisplayName string
+	Email       string
+	Role        string
+	Password    string
 }
 
-// CreateUser adds a doctor's account.
-func (s *Service) CreateUser(ctx context.Context, username, password string) (store.User, error) {
-	username = strings.TrimSpace(username)
-	if username == "" || password == "" {
-		return store.User{}, errors.New("username and password must not be empty")
+// CheckPassword enforces the password rules.
+func CheckPassword(password string) error {
+	if len(password) < MinPasswordLen || len(password) > MaxPasswordLen {
+		return fmt.Errorf("%w: the password must be %d to %d bytes long", ErrInvalidInput, MinPasswordLen, MaxPasswordLen)
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	return nil
+}
+
+func normalizeUsername(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// CreateUser adds an account to a clinic.
+func (s *Service) CreateUser(ctx context.Context, n NewUser) (store.User, error) {
+	username := normalizeUsername(n.Username)
+	if !usernamePattern.MatchString(username) {
+		return store.User{}, fmt.Errorf("%w: the username must be 3 to 64 characters: a-z, 0-9, dot, dash, underscore", ErrInvalidInput)
+	}
+	switch n.Role {
+	case store.RoleOwner, store.RoleAdmin, store.RoleDoctor:
+	default:
+		return store.User{}, fmt.Errorf("%w: the role must be owner, admin or doctor", ErrInvalidInput)
+	}
+	if err := CheckPassword(n.Password); err != nil {
+		return store.User{}, err
+	}
+	name := strings.TrimSpace(n.DisplayName)
+	if name == "" {
+		name = username
+	}
+	if len([]rune(name)) > 200 {
+		return store.User{}, fmt.Errorf("%w: the display name is too long", ErrInvalidInput)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(n.Password), s.cost)
 	if err != nil {
 		return store.User{}, err
 	}
-	u := store.User{
-		ID:           uuid.NewString(),
+	return s.users.CreateUser(ctx, store.User{
+		ClinicID:     n.ClinicID,
 		Username:     username,
 		PasswordHash: string(hash),
-		DisplayName:  username,
-		CreatedAt:    time.Now(),
-	}
-	return u, s.users.CreateUser(ctx, u)
+		DisplayName:  name,
+		Email:        strings.TrimSpace(n.Email),
+		Role:         n.Role,
+	})
 }
 
-func (s *Service) Login(ctx context.Context, username, password string) (token string, user store.User, expires time.Time, err error) {
-	user, err = s.users.UserByUsername(ctx, strings.TrimSpace(username))
+// SetPassword replaces a user's password and signs them out everywhere.
+func (s *Service) SetPassword(ctx context.Context, userID, password string) error {
+	if err := CheckPassword(password); err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), s.cost)
+	if err != nil {
+		return err
+	}
+	return s.users.SetPassword(ctx, userID, string(hash))
+}
+
+func (s *Service) Login(ctx context.Context, username, password string, meta Meta) (token string, user store.User, expires time.Time, err error) {
+	user, err = s.users.UserByUsername(ctx, normalizeUsername(username))
 	if errors.Is(err, store.ErrNotFound) {
 		_ = bcrypt.CompareHashAndPassword(s.decoy, []byte(password))
+		s.audit(ctx, store.Event{Action: "login_failed", IP: meta.IP, Details: map[string]string{"reason": "unknown_user"}})
 		return "", store.User{}, time.Time{}, ErrInvalidCredentials
 	}
 	if err != nil {
 		return "", store.User{}, time.Time{}, err
 	}
-	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+
+	fail := func(reason string) (string, store.User, time.Time, error) {
+		s.audit(ctx, store.Event{ClinicID: user.ClinicID, UserID: user.ID, Action: "login_failed", IP: meta.IP,
+			Details: map[string]string{"reason": reason}})
 		return "", store.User{}, time.Time{}, ErrInvalidCredentials
+	}
+	// A locked or switched-off account answers exactly like a wrong password.
+	if !user.IsActive || user.Locked(time.Now()) {
+		_ = bcrypt.CompareHashAndPassword(s.decoy, []byte(password))
+		reason := "locked"
+		if !user.IsActive {
+			reason = "disabled"
+		}
+		return fail(reason)
+	}
+	if bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)) != nil {
+		if err := s.users.RecordLoginFailure(ctx, user.ID); err != nil {
+			slog.Error("record login failure", "error", err)
+		}
+		return fail("bad_password")
 	}
 
 	raw := make([]byte, 32)
@@ -99,9 +195,17 @@ func (s *Service) Login(ctx context.Context, username, password string) (token s
 	token = base64.RawURLEncoding.EncodeToString(raw)
 	now := time.Now()
 	expires = now.Add(s.ttl)
-	if err := s.users.CreateSession(ctx, hashToken(token), user.ID, now, expires); err != nil {
+	err = s.users.CreateSession(ctx, store.Session{
+		TokenHash: hashToken(token), UserID: user.ID, CreatedAt: now, ExpiresAt: expires,
+		IP: meta.IP, UserAgent: meta.UserAgent,
+	})
+	if err != nil {
 		return "", store.User{}, time.Time{}, fmt.Errorf("create session: %w", err)
 	}
+	if err := s.users.RecordLoginSuccess(ctx, user.ID); err != nil {
+		slog.Error("record login success", "error", err)
+	}
+	s.audit(ctx, store.Event{ClinicID: user.ClinicID, UserID: user.ID, Action: "login_ok", IP: meta.IP})
 	return token, user, expires, nil
 }
 
@@ -110,18 +214,34 @@ func (s *Service) Authenticate(ctx context.Context, token string) (store.User, e
 	if token == "" {
 		return store.User{}, ErrInvalidCredentials
 	}
-	user, err := s.users.SessionUser(ctx, hashToken(token), time.Now())
+	hash := hashToken(token)
+	user, err := s.users.SessionUser(ctx, hash, time.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return store.User{}, ErrInvalidCredentials
 	}
-	return user, err
+	if err != nil {
+		return store.User{}, err
+	}
+	if err := s.users.TouchSession(ctx, hash); err != nil {
+		slog.Warn("touch session", "error", err)
+	}
+	return user, nil
 }
 
-func (s *Service) Logout(ctx context.Context, token string) error {
-	return s.users.DeleteSession(ctx, hashToken(token))
+func (s *Service) Logout(ctx context.Context, token string, user store.User, meta Meta) error {
+	err := s.users.DeleteSession(ctx, hashToken(token))
+	s.audit(ctx, store.Event{ClinicID: user.ClinicID, UserID: user.ID, Action: "logout", IP: meta.IP})
+	return err
 }
 
-func hashToken(token string) string {
+// audit writes an event; a failure is logged and never fails the request.
+func (s *Service) audit(ctx context.Context, e store.Event) {
+	if err := s.users.Audit(context.WithoutCancel(ctx), e); err != nil {
+		slog.Error("audit", "action", e.Action, "error", err)
+	}
+}
+
+func hashToken(token string) []byte {
 	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
+	return sum[:]
 }

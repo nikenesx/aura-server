@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
 
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/auth"
@@ -36,11 +35,12 @@ type Store interface {
 	CreateAppointment(ctx context.Context, a store.Appointment) error
 	Appointment(ctx context.Context, id, userID string) (store.Appointment, error)
 	ListAppointments(ctx context.Context, userID string, before time.Time, limit int) ([]store.Appointment, error)
-	SaveCardEdit(ctx context.Context, id, userID string, card json.RawMessage) error
+	SaveCardEdit(ctx context.Context, id, userID string, card json.RawMessage, ip string) error
 	RestartCard(ctx context.Context, id, userID string, progress int) error
 	TouchUpload(ctx context.Context, id, userID string) error
 	FinishUpload(ctx context.Context, id, userID string) error
 	DeleteUploading(ctx context.Context, id, userID string) error
+	Audit(ctx context.Context, e store.Event) error
 }
 
 type Worker interface {
@@ -146,7 +146,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		contentType = "application/octet-stream"
 	}
 
-	id := uuid.NewString()
+	id := store.NewID()
 	key := audio.Key(id, ext)
 	uploadID, err := h.audio.CreateUpload(r.Context(), key, contentType)
 	if err != nil {
@@ -156,6 +156,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	err = h.db.CreateAppointment(r.Context(), store.Appointment{
 		ID:          id,
+		ClinicID:    user.ClinicID,
 		UserID:      user.ID,
 		CreatedAt:   time.Now(),
 		Filename:    filename,
@@ -171,6 +172,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	h.audit(r, user, "upload_create", id, map[string]any{"filename": filename, "size_bytes": req.SizeBytes})
 	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
 		"id":         id,
 		"part_size":  h.PartSize,
@@ -212,7 +214,7 @@ func (h *Handler) createLegacy(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) saveLegacy(w http.ResponseWriter, r *http.Request, user store.User, part *multipart.Part) {
 	filename := cleanFilename(part.FileName())
-	id := uuid.NewString()
+	id := store.NewID()
 	key := audio.Key(id, safeExt(filename))
 	contentType := audio.ContentType(filename)
 
@@ -230,6 +232,7 @@ func (h *Handler) saveLegacy(w http.ResponseWriter, r *http.Request, user store.
 
 	err = h.db.CreateAppointment(r.Context(), store.Appointment{
 		ID:          id,
+		ClinicID:    user.ClinicID,
 		UserID:      user.ID,
 		CreatedAt:   time.Now(),
 		Filename:    filename,
@@ -243,6 +246,7 @@ func (h *Handler) saveLegacy(w http.ResponseWriter, r *http.Request, user store.
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	h.audit(r, user, "upload_create", id, map[string]any{"filename": filename, "size_bytes": n, "legacy": true})
 	h.worker.Notify()
 	httpx.WriteJSON(w, http.StatusAccepted, map[string]string{"id": id})
 }
@@ -345,7 +349,7 @@ func (h *Handler) SaveCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, _ := auth.UserFrom(r.Context())
-	if err := h.db.SaveCardEdit(r.Context(), a.ID, user.ID, raw); err != nil {
+	if err := h.db.SaveCardEdit(r.Context(), a.ID, user.ID, raw, httpx.ClientIP(r)); err != nil {
 		slog.Error("save card", "id", a.ID, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -375,6 +379,7 @@ func (h *Handler) Regenerate(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	h.audit(r, user, "card_regenerate", a.ID, nil)
 	h.worker.NotifyCards()
 	httpx.WriteJSON(w, http.StatusAccepted, map[string]string{"id": a.ID})
 }
@@ -396,6 +401,8 @@ func (h *Handler) Audio(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	user, _ := auth.UserFrom(r.Context())
+	h.audit(r, user, "audio_access", a.ID, nil)
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, link, http.StatusFound)
 }
@@ -560,6 +567,10 @@ func (h *Handler) UploadComplete(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	if err == nil {
+		user, _ := auth.UserFrom(ctx)
+		h.audit(r, user, "upload_complete", a.ID, map[string]any{"size_bytes": a.AudioBytes})
+	}
 	h.worker.Notify()
 	httpx.WriteJSON(w, http.StatusAccepted, map[string]string{"id": a.ID})
 }
@@ -595,6 +606,18 @@ func (h *Handler) find(w http.ResponseWriter, r *http.Request) (store.Appointmen
 		return store.Appointment{}, false
 	}
 	return a, true
+}
+
+// audit records who did what to an appointment. A failure is logged: the
+// request itself has already done its work.
+func (h *Handler) audit(r *http.Request, user store.User, action, appointmentID string, details any) {
+	err := h.db.Audit(context.WithoutCancel(r.Context()), store.Event{
+		ClinicID: user.ClinicID, UserID: user.ID, Action: action,
+		EntityType: "appointment", EntityID: appointmentID, IP: httpx.ClientIP(r), Details: details,
+	})
+	if err != nil {
+		slog.Error("audit", "action", action, "id", appointmentID, "error", err)
+	}
 }
 
 // extendDeadline lifts the server-wide deadline for one long request. It only

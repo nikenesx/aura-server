@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +23,13 @@ import (
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/store"
+	"github.com/nikenesx/aura-server/internal/store/storetest"
 )
+
+func TestMain(m *testing.M) { os.Exit(storetest.Run(m)) }
+
+// testPassword is the password of the "admin" doctor made by newAPI.
+const testPassword = "correct horse 1"
 
 type fakeRunner struct{}
 
@@ -47,28 +53,29 @@ func (fakeCards) Make(context.Context, []card.Line, map[string]string, func(floa
 }
 
 type api struct {
-	t   *testing.T
-	url string
-	db  *store.DB
-	mem *audio.Memory
+	t        *testing.T
+	url      string
+	db       *store.DB
+	mem      *audio.Memory
+	env      *storetest.Env
+	clinicID string
 }
 
 func newAPI(t *testing.T, maxUpload int64) *api {
 	t.Helper()
-	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	db, err := store.Open(ctx, filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
+	env := storetest.New(t)
+	db := env.DB
 	rec := audio.NewMemory()
-	authService, err := auth.NewService(db, time.Hour)
+	authService, err := auth.NewService(db, time.Hour, auth.WithBcryptCost(bcrypt.MinCost))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authService.Bootstrap(ctx, "admin", "1234"); err != nil {
+	_, err = authService.CreateUser(ctx, auth.NewUser{
+		ClinicID: env.Clinic.ID, Username: "admin", DisplayName: "Dr. Admin", Role: store.RoleOwner, Password: testPassword,
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -77,6 +84,9 @@ func newAPI(t *testing.T, maxUpload int64) *api {
 	if err := worker.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// The worker must stop before the database closes (cleanups run last-in first).
+	t.Cleanup(worker.Wait)
+	t.Cleanup(cancel)
 	h := appointments.NewHandler(db, rec, worker)
 	h.MaxUpload = maxUpload
 	// Tiny parts keep the multipart tests short.
@@ -84,7 +94,36 @@ func newAPI(t *testing.T, maxUpload int64) *api {
 
 	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h))
 	t.Cleanup(srv.Close)
-	return &api{t: t, url: srv.URL, db: db, mem: rec}
+	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID}
+}
+
+// addDoctor creates a second doctor in the same clinic.
+func (a *api) addDoctor(username, password string) store.User {
+	a.t.Helper()
+	u, err := a.db.CreateUser(context.Background(), store.User{
+		ClinicID: a.clinicID, Username: username, PasswordHash: mustHash(a.t, password), DisplayName: username, Role: store.RoleDoctor,
+	})
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return u
+}
+
+// auditActions lists the audit log's actions in order.
+func (a *api) auditActions() []string {
+	a.t.Helper()
+	rows, err := a.env.Admin(a.t).Query(context.Background(), `SELECT action FROM aura.audit_log ORDER BY id`)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		_ = rows.Scan(&s)
+		out = append(out, s)
+	}
+	return out
 }
 
 func (a *api) do(method, path, token string, body io.Reader, header map[string]string) (*http.Response, []byte) {
@@ -159,19 +198,19 @@ func TestAuthRequired(t *testing.T) {
 	if _, code := a.login("admin", "wrong"); code != http.StatusUnauthorized {
 		t.Fatalf("wrong password: %d", code)
 	}
-	if _, code := a.login("nobody", "1234"); code != http.StatusUnauthorized {
+	if _, code := a.login("nobody", testPassword); code != http.StatusUnauthorized {
 		t.Fatalf("unknown user: %d", code)
 	}
 	if resp, _ := a.do(http.MethodGet, "/health", "", nil, nil); resp.StatusCode != http.StatusOK {
 		t.Fatalf("health must stay public: %d", resp.StatusCode)
 	}
 
-	token, code := a.login("admin", "1234")
+	token, code := a.login("admin", testPassword)
 	if code != http.StatusOK || token == "" {
 		t.Fatalf("login: %d", code)
 	}
 	resp, data := a.do(http.MethodGet, "/v1/auth/me", token, nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"username":"admin"`) {
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(data), `"username":"admin"`) || !strings.Contains(string(data), `"role":"owner"`) || !strings.Contains(string(data), `"name":"Test clinic"`) {
 		t.Fatalf("me: %d %s", resp.StatusCode, data)
 	}
 
@@ -185,7 +224,7 @@ func TestAuthRequired(t *testing.T) {
 
 func TestAppointmentFlow(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 
 	resp, data := a.upload(token, "visit.m4a", "RIFF-audio-bytes")
 	if resp.StatusCode != http.StatusAccepted {
@@ -249,14 +288,14 @@ func TestAppointmentFlow(t *testing.T) {
 
 func TestDoctorsSeeOnlyTheirOwn(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	admin, _ := a.login("admin", "1234")
+	admin, _ := a.login("admin", testPassword)
 	_, data := a.upload(admin, "visit.wav", "RIFF")
 	var created struct {
 		ID string `json:"id"`
 	}
 	_ = json.Unmarshal(data, &created)
 
-	_ = a.db.CreateUser(context.Background(), store.User{ID: "u2", Username: "vet2", PasswordHash: mustHash(t, "pw"), DisplayName: "vet2", CreatedAt: time.Now()})
+	a.addDoctor("vet2", "pw")
 	other, code := a.login("vet2", "pw")
 	if code != http.StatusOK {
 		t.Fatalf("second doctor login: %d", code)
@@ -280,7 +319,7 @@ func TestDoctorsSeeOnlyTheirOwn(t *testing.T) {
 
 func TestUploadLimits(t *testing.T) {
 	a := newAPI(t, 8)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 	if resp, _ := a.upload(token, "big.wav", "123456789"); resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("too large: %d", resp.StatusCode)
 	}
@@ -336,7 +375,7 @@ func completeBody(etags ...string) map[string]any {
 
 func TestDirectUploadFlow(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 	up := a.startUpload(token)
 	base := "/v1/appointments/" + up.id
 
@@ -392,7 +431,7 @@ func TestDirectUploadFlow(t *testing.T) {
 
 func TestUploadSizeMismatchIsRejected(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 	up := a.startUpload(token)
 	e1 := a.mem.PutPart(up.uploadID, 1, []byte("0123"))
 	e2 := a.mem.PutPart(up.uploadID, 2, []byte("4567"))
@@ -412,7 +451,7 @@ func TestUploadSizeMismatchIsRejected(t *testing.T) {
 
 func TestUploadCancel(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 	up := a.startUpload(token)
 	if code, _ := a.jsonDo(http.MethodDelete, "/v1/appointments/"+up.id+"/upload", token, nil); code != http.StatusNoContent {
 		t.Fatalf("cancel: %d", code)
@@ -427,7 +466,7 @@ func TestUploadCancel(t *testing.T) {
 
 func TestUploadValidation(t *testing.T) {
 	a := newAPI(t, 100)
-	token, _ := a.login("admin", "1234")
+	token, _ := a.login("admin", testPassword)
 	for name, c := range map[string]struct {
 		body map[string]any
 		want int
@@ -445,7 +484,7 @@ func TestUploadValidation(t *testing.T) {
 	}
 
 	b := newAPI(t, 1<<20)
-	token, _ = b.login("admin", "1234")
+	token, _ = b.login("admin", testPassword)
 	up := b.startUpload(token)
 	base := "/v1/appointments/" + up.id
 	if code, _ := b.jsonDo(http.MethodPost, base+"/upload/parts", token, map[string]any{"part_numbers": []int{4}}); code != http.StatusBadRequest {
@@ -461,9 +500,9 @@ func TestUploadValidation(t *testing.T) {
 
 func TestUploadBelongsToItsDoctor(t *testing.T) {
 	a := newAPI(t, 1<<20)
-	admin, _ := a.login("admin", "1234")
+	admin, _ := a.login("admin", testPassword)
 	up := a.startUpload(admin)
-	_ = a.db.CreateUser(context.Background(), store.User{ID: "u2", Username: "vet2", PasswordHash: mustHash(t, "pw"), DisplayName: "vet2", CreatedAt: time.Now()})
+	a.addDoctor("vet2", "pw")
 	other, _ := a.login("vet2", "pw")
 	base := "/v1/appointments/" + up.id
 	for method, path := range map[string]string{http.MethodGet: "/upload", http.MethodDelete: "/upload", http.MethodPost: "/upload/parts"} {
@@ -483,4 +522,115 @@ func mustHash(t *testing.T, password string) string {
 		t.Fatal(err)
 	}
 	return string(hash)
+}
+
+func TestLoginLocksAfterRepeatedFailures(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	for i := 0; i < store.MaxFailedLogins; i++ {
+		if _, code := a.login("admin", "wrong password"); code != http.StatusUnauthorized {
+			t.Fatalf("failure #%d: %d", i+1, code)
+		}
+	}
+	// Even the right password is refused, and the answer is the usual one.
+	if _, code := a.login("admin", testPassword); code != http.StatusUnauthorized {
+		t.Fatalf("a locked account must refuse the right password too: %d", code)
+	}
+	var failed int
+	err := a.env.Admin(t).QueryRow(context.Background(), `SELECT count(*) FROM aura.audit_log WHERE action = 'login_failed'`).Scan(&failed)
+	if err != nil || failed != store.MaxFailedLogins+1 {
+		t.Fatalf("every refused login must be audited: %d %v", failed, err)
+	}
+}
+
+func TestDisabledDoctorIsSignedOut(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	u := a.addDoctor("vet2", "pw")
+	token, code := a.login("vet2", "pw")
+	if code != http.StatusOK {
+		t.Fatalf("login: %d", code)
+	}
+	if resp, _ := a.do(http.MethodGet, "/v1/appointments", token, nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("before: %d", resp.StatusCode)
+	}
+	if err := a.db.SetActive(context.Background(), u.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := a.do(http.MethodGet, "/v1/appointments", token, nil, nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("a disabled doctor's token must stop working: %d", resp.StatusCode)
+	}
+	if _, code := a.login("vet2", "pw"); code != http.StatusUnauthorized {
+		t.Fatalf("a disabled doctor must not log in: %d", code)
+	}
+}
+
+func TestAuditTrail(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	token, _ := a.login("admin", testPassword)
+	_, data := a.upload(token, "visit.m4a", "RIFF-audio-bytes")
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &created)
+	a.waitDone(token, created.ID)
+
+	base := "/v1/appointments/" + created.ID
+	a.do(http.MethodGet, base+"/audio", token, nil, nil)
+	a.do(http.MethodPut, base+"/card", token, strings.NewReader(`{"sections":[{"fields":[{"key":"pet_name","value":"Мурка"}]}]}`), nil)
+	a.do(http.MethodPost, base+"/card/regenerate", token, nil, nil)
+	a.waitDone(token, created.ID)
+	a.do(http.MethodPost, "/v1/auth/logout", token, nil, nil)
+
+	got := strings.Join(a.auditActions(), ",")
+	if want := "login_ok,upload_create,audio_access,card_edit,card_regenerate,logout"; got != want {
+		t.Fatalf("audit trail:\n got %s\nwant %s", got, want)
+	}
+	var revisions int
+	if err := a.env.Admin(t).QueryRow(context.Background(), `SELECT count(*) FROM aura.card_revisions`).Scan(&revisions); err != nil || revisions != 1 {
+		t.Fatalf("revisions: %d %v", revisions, err)
+	}
+}
+
+func TestHealthIsUnavailableWithoutDatabase(t *testing.T) {
+	down := httptest.NewServer(&health.Handler{DBOK: func(context.Context) bool { return false }})
+	defer down.Close()
+	resp, err := http.Get(down.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("health without a database: %d", resp.StatusCode)
+	}
+	up := httptest.NewServer(&health.Handler{DBOK: func(context.Context) bool { return true }})
+	defer up.Close()
+	resp, err = http.Get(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("health with a database: %d", resp.StatusCode)
+	}
+}
+
+func TestRealIPIsTrustedOnlyFromTheLocalProxy(t *testing.T) {
+	var seen string
+	h := realIP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen = r.RemoteAddr }))
+	for _, c := range []struct{ remote, header, want string }{
+		{"127.0.0.1:5555", "203.0.113.9", "203.0.113.9:0"},        // nginx on this machine
+		{"[::1]:5555", "2001:db8::1", "[2001:db8::1]:0"},          // same, over IPv6
+		{"198.51.100.4:5555", "203.0.113.9", "198.51.100.4:5555"}, // a direct caller cannot forge it
+		{"127.0.0.1:5555", "not-an-ip", "127.0.0.1:5555"},
+		{"127.0.0.1:5555", "", "127.0.0.1:5555"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = c.remote
+		if c.header != "" {
+			r.Header.Set("X-Real-IP", c.header)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), r)
+		if seen != c.want {
+			t.Errorf("remote %s, X-Real-IP %q: got %s, want %s", c.remote, c.header, seen, c.want)
+		}
+	}
 }

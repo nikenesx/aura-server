@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -34,9 +33,10 @@ type Config struct {
 	LLMModel   string
 	LLMTimeout time.Duration
 
-	// DataDir holds the SQLite database unless DBPath points elsewhere.
-	DataDir string
-	DBPath  string
+	// DatabaseURL is the PostgreSQL connection string of the application role.
+	// In production it is a unix socket: postgres:///aura?host=/var/run/postgresql&user=aura_app
+	DatabaseURL string
+	DBMaxConns  int32
 
 	// Recordings live in S3. Prefix keeps environments apart in one bucket.
 	S3Endpoint  string
@@ -57,32 +57,26 @@ type Config struct {
 	ASRAudioURLTTL   time.Duration
 
 	SessionTTL time.Duration
-	// The bootstrap account is created only when there are no users yet.
-	BootstrapUser     string
-	BootstrapPassword string
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		HTTPAddr:          envOrDefault("HTTP_ADDR", ":8080"),
-		LogLevel:          envOrDefault("LOG_LEVEL", "info"),
-		ASRURL:            strings.TrimRight(envOrDefault("ASR_URL", "http://127.0.0.1:8090"), "/"),
-		MaxUploadBytes:    defaultMaxUploadBytes,
-		LLMURL:            strings.TrimRight(os.Getenv("LLM_URL"), "/"),
-		LLMModel:          envOrDefault("LLM_MODEL", "t-lite"),
-		DataDir:           envOrDefault("DATA_DIR", "data"),
-		S3Endpoint:        strings.TrimRight(os.Getenv("S3_ENDPOINT"), "/"),
-		S3Region:          envOrDefault("S3_REGION", "ru-1"),
-		S3Bucket:          os.Getenv("S3_BUCKET"),
-		S3AccessKey:       os.Getenv("S3_ACCESS_KEY"),
-		S3SecretKey:       os.Getenv("S3_SECRET_KEY"),
-		S3Prefix:          os.Getenv("S3_PREFIX"),
-		S3PathStyle:       true,
-		UploadPartSize:    defaultPartSize,
-		BootstrapUser:     envOrDefault("AUTH_BOOTSTRAP_USER", "admin"),
-		BootstrapPassword: envOrDefault("AUTH_BOOTSTRAP_PASSWORD", "1234"),
+		HTTPAddr:       envOrDefault("HTTP_ADDR", ":8080"),
+		LogLevel:       envOrDefault("LOG_LEVEL", "info"),
+		ASRURL:         strings.TrimRight(envOrDefault("ASR_URL", "http://127.0.0.1:8090"), "/"),
+		MaxUploadBytes: defaultMaxUploadBytes,
+		LLMURL:         strings.TrimRight(os.Getenv("LLM_URL"), "/"),
+		LLMModel:       envOrDefault("LLM_MODEL", "t-lite"),
+		DatabaseURL:    os.Getenv("DATABASE_URL"),
+		S3Endpoint:     strings.TrimRight(os.Getenv("S3_ENDPOINT"), "/"),
+		S3Region:       envOrDefault("S3_REGION", "ru-1"),
+		S3Bucket:       os.Getenv("S3_BUCKET"),
+		S3AccessKey:    os.Getenv("S3_ACCESS_KEY"),
+		S3SecretKey:    os.Getenv("S3_SECRET_KEY"),
+		S3Prefix:       os.Getenv("S3_PREFIX"),
+		S3PathStyle:    true,
+		UploadPartSize: defaultPartSize,
 	}
-	cfg.DBPath = envOrDefault("DB_PATH", filepath.Join(cfg.DataDir, "aura.db"))
 	if cfg.S3Prefix != "" && !strings.HasSuffix(cfg.S3Prefix, "/") {
 		cfg.S3Prefix += "/"
 	}
@@ -110,8 +104,15 @@ func Load() (Config, error) {
 	if cfg.ASRURL == "" {
 		return Config{}, fmt.Errorf("ASR_URL must not be empty")
 	}
-	if cfg.BootstrapUser == "" || cfg.BootstrapPassword == "" {
-		return Config{}, fmt.Errorf("AUTH_BOOTSTRAP_USER and AUTH_BOOTSTRAP_PASSWORD must not be empty")
+	if cfg.DatabaseURL == "" {
+		return Config{}, fmt.Errorf("DATABASE_URL must not be empty")
+	}
+	if raw := os.Getenv("DB_MAX_CONNS"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || n < 2 {
+			return Config{}, fmt.Errorf("DB_MAX_CONNS must be an integer of at least 2")
+		}
+		cfg.DBMaxConns = int32(n)
 	}
 
 	if raw := os.Getenv("MAX_UPLOAD_BYTES"); raw != "" {

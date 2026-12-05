@@ -1,111 +1,213 @@
-// Package store keeps users, sessions and appointments in SQLite.
+// Package store keeps clinics, users, sessions, appointments and the audit log
+// in PostgreSQL.
 //
-// The SQL stays portable (no SQLite-only syntax beyond the driver setup), so a
-// Postgres implementation can satisfy the same methods later.
+// The schema is in migrations/ and is applied by cmd/migrate (or Migrate), never
+// by the API itself: the API connects as a role that cannot change the schema.
 package store
 
 import (
 	"context"
-	"database/sql"
-	"embed"
 	"errors"
 	"fmt"
 	"io/fs"
-	"path/filepath"
-	"sort"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-//go:embed migrations/*.sql
-var migrations embed.FS
 
 // ErrNotFound means the row does not exist or belongs to another user.
 var ErrNotFound = errors.New("not found")
 
-type DB struct {
-	db *sql.DB
+// ErrConflict means a unique constraint was violated (for example, a username that is taken).
+var ErrConflict = errors.New("already exists")
+
+// PoolOptions tunes the connection pool. Zero values mean the defaults.
+type PoolOptions struct {
+	MaxConns int32
+	MinConns int32
+	// ConnectTimeout is how long Open keeps retrying while the database is unreachable.
+	ConnectTimeout time.Duration
 }
 
-func Open(ctx context.Context, path string) (*DB, error) {
-	dsn := filepath.ToSlash(path) + "?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+type DB struct {
+	pool *pgxpool.Pool
+}
+
+// Open connects to PostgreSQL. A database that is still starting (after a reboot
+// it may come up later than the API) is retried with backoff for up to
+// opts.ConnectTimeout (60 s by default).
+func Open(ctx context.Context, dsn string, opts PoolOptions) (*DB, error) {
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
-	// SQLite has one writer. One connection keeps writes from racing into
-	// "database is locked"; the load here is a handful of doctors.
-	db.SetMaxOpenConns(1)
-	if err := db.PingContext(ctx); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
+	cfg.MaxConns = 10
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = opts.MaxConns
 	}
-	s := &DB{db: db}
-	if err := s.migrate(ctx); err != nil {
-		_ = db.Close()
+	cfg.MinConns = min(2, cfg.MaxConns)
+	if opts.MinConns > 0 {
+		cfg.MinConns = min(opts.MinConns, cfg.MaxConns)
+	}
+	cfg.MaxConnLifetime = time.Hour
+	cfg.MaxConnIdleTime = 30 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+	if cfg.ConnConfig.RuntimeParams["application_name"] == "" {
+		cfg.ConnConfig.RuntimeParams["application_name"] = "aura-api"
+	}
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open database pool: %w", err)
+	}
+	timeout := opts.ConnectTimeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	if err := waitForDB(ctx, pool, timeout); err != nil {
+		pool.Close()
 		return nil, err
 	}
-	return s, nil
+	return &DB{pool: pool}, nil
 }
 
-func (s *DB) Close() error {
-	return s.db.Close()
-}
-
-func (s *DB) migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx,
-		`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`,
-	); err != nil {
-		return fmt.Errorf("create schema_migrations: %w", err)
+func waitForDB(ctx context.Context, pool *pgxpool.Pool, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	delay := 500 * time.Millisecond
+	for {
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := pool.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().Add(delay).After(deadline) {
+			return fmt.Errorf("database is not reachable: %w", err)
+		}
+		slog.Warn("database is not reachable yet, retrying", "error", err, "in", delay)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 8*time.Second)
 	}
+}
 
-	names, err := fs.Glob(migrations, "migrations/*.sql")
+// Close releases the pool. Call it last, after everything that uses the database has stopped.
+func (s *DB) Close() error {
+	s.pool.Close()
+	return nil
+}
+
+// Ping checks the database for /health.
+func (s *DB) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
+}
+
+// CheckSchema fails when the database is behind the migrations built into this
+// binary, so the API never runs against a schema it does not know.
+func (s *DB) CheckSchema(ctx context.Context) error {
+	want, err := latestMigration()
 	if err != nil {
 		return err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		version, err := strconv.Atoi(strings.SplitN(filepath.Base(name), "_", 2)[0])
-		if err != nil {
-			return fmt.Errorf("migration %s: name must start with a number", name)
+	var have int64
+	err = s.pool.QueryRow(ctx,
+		`SELECT COALESCE(max(version_id), 0) FROM aura.goose_db_version WHERE is_applied`).Scan(&have)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42P01" { // undefined_table
+			return errors.New("the database schema is missing: run `migrate up` first")
 		}
-		var applied int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&applied); err != nil {
-			return err
-		}
-		if applied > 0 {
-			continue
-		}
-		body, err := migrations.ReadFile(name)
-		if err != nil {
-			return err
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, string(body)); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("migration %s: %w", name, err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, version, ms(time.Now())); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if have < want {
+		return fmt.Errorf("the database schema is at version %d, this build needs %d: run `migrate up` first", have, want)
 	}
 	return nil
 }
 
-func ms(t time.Time) int64 {
-	return t.UnixMilli()
+// latestMigration is the highest version among the embedded migrations.
+func latestMigration() (int64, error) {
+	entries, err := fs.ReadDir(migrations, "migrations")
+	if err != nil {
+		return 0, err
+	}
+	var latest int64
+	for _, e := range entries {
+		num, _, _ := strings.Cut(e.Name(), "_")
+		v, err := strconv.ParseInt(num, 10, 64)
+		if err != nil {
+			continue
+		}
+		latest = max(latest, v)
+	}
+	return latest, nil
 }
 
-func fromMS(v int64) time.Time {
-	return time.UnixMilli(v).UTC()
+// exec runs a statement that must change a row; ErrNotFound when none matched.
+func (s *DB) exec(ctx context.Context, query string, args ...any) error {
+	return execOn(ctx, s.pool, query, args...)
+}
+
+type execer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func execOn(ctx context.Context, e execer, query string, args ...any) error {
+	tag, err := e.Exec(ctx, query, args...)
+	if err != nil {
+		return mapErr(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// mapErr turns driver errors the callers care about into the package's errors.
+func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505": // unique_violation
+			return fmt.Errorf("%w: %s", ErrConflict, pgErr.ConstraintName)
+		case "22P02": // invalid_text_representation, e.g. a malformed uuid
+			return fmt.Errorf("%w: %s", ErrNotFound, pgErr.Message)
+		}
+	}
+	return err
+}
+
+// NewID makes a time-ordered UUID (v7), so new rows land at the end of the indexes.
+func NewID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		// Only fails when the system has no randomness; there is nothing to do then.
+		panic(err)
+	}
+	return id.String()
+}
+
+// validID reports whether id is a UUID. Lookups by a malformed id mean "not
+// found" instead of a database error.
+func validID(id string) bool {
+	_, err := uuid.Parse(id)
+	return err == nil
 }

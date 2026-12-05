@@ -1,6 +1,6 @@
 # aura-server
 
-Backend API for the Aura desktop application — processes veterinary appointment audio recordings.
+Backend API for the Aura desktop application — processes veterinary appointment audio recordings. Recordings live in S3, everything else (clinics, accounts, appointments, transcripts, cards, audit log) in PostgreSQL.
 
 ## Requirements
 
@@ -22,7 +22,14 @@ Or:
 
 ```bash
 cp .env.example .env
-docker compose up --build -d --wait
+docker compose up --build -d --wait     # db, migrate (one-off), asr, llm, api
+```
+
+Then create a clinic and a doctor to sign in with (see "Database"):
+
+```bash
+docker compose run --rm --entrypoint /aura-admin api clinic create --name "Test clinic"
+docker compose run --rm --entrypoint /aura-admin api user create --clinic <id> --username doctor --role owner
 ```
 
 The API listens on `http://127.0.0.1:8080`. Go, Python, CUDA, ffmpeg, and models stay inside the images; model weights are cached in a Docker volume after the first start.
@@ -31,10 +38,10 @@ The API listens on `http://127.0.0.1:8080`. Go, Python, CUDA, ffmpeg, and models
 
 ```bash
 curl http://localhost:8080/health
-# {"status":"ok","asr":"ok","llm":"ok"}
+# {"status":"ok","db":"ok","asr":"ok","llm":"ok","s3":"ok"}
 ```
 
-`llm` is `disabled` when `LLM_URL` is empty.
+`llm` is `disabled` when `LLM_URL` is empty. `/health` answers `503` (`"status":"unavailable"`) when the database cannot be reached, and recovers on its own when it comes back.
 
 ## Transcribe
 
@@ -180,11 +187,122 @@ Check a bucket before first use (it writes only under `s3check/` and cleans up):
 S3_ENDPOINT=... S3_BUCKET=... S3_ACCESS_KEY=... S3_SECRET_KEY=... go run ./cmd/s3check
 ```
 
+## Database
+
+PostgreSQL **18** (the newest major with a `.1` release: [versioning policy](https://www.postgresql.org/support/versioning/), 18.7 when this was written; 19 had only 19.0). Everything lives in the schema `aura`. The Go code uses `pgx/v5` with a connection pool; the schema is managed by [goose](https://github.com/pressly/goose) migrations in `internal/store/migrations/`, applied by `cmd/migrate`, never by the API. On start the API checks that the schema is at the version it was built for and refuses to run otherwise (`run migrate up`).
+
+| Table | What it holds |
+|---|---|
+| `clinics`, `users` | Clinics and accounts. Roles: `owner`, `admin`, `doctor`. Accounts are switched off (`is_active`), never deleted |
+| `sessions` | SHA-256 of the session token (`bytea`), expiry, IP, user agent |
+| `appointments` | The narrow "hot" row: status, progress, S3 key, and the pet/owner/diagnosis columns of the history list |
+| `appointment_content` | The heavy JSON: transcript, waveform, roles, the model's card and the doctor's card |
+| `card_revisions` | Every edit of a card by a doctor |
+| `audit_log` | Append-only trail: `login_ok`, `login_failed`, `logout`, `card_edit`, `card_regenerate`, `audio_access`, `upload_create`, `upload_complete`, account changes by the CLI |
+
+### Local development
+
+```bash
+docker compose up -d --wait db     # or: make db-up
+go run ./cmd/migrate up            # or: make migrate (DATABASE_MIGRATE_URL, see .env.example)
+go run ./cmd/aura-admin clinic create --name "Test clinic"
+go run ./cmd/aura-admin user create --clinic <id> --username doctor --name "Dr. Doctor" --role owner
+make run
+```
+
+`scripts/run-local-api.ps1` does the first two steps itself. Local roles and passwords are created by `docker/postgres/init.sql` (every login role has the password `dev`; production uses peer authentication). Data lives in the `pg-data` volume: `docker compose down -v` wipes it.
+
+`aura-admin` (instead of the old `useradd`) takes `DATABASE_URL`:
+
+```
+aura-admin clinic create --name NAME           aura-admin clinic list
+aura-admin user create --clinic ID --username NAME --role owner|admin|doctor [--name DISPLAY] [--email EMAIL]
+aura-admin user list [--clinic ID]             aura-admin user passwd USERNAME
+aura-admin user disable|enable USERNAME        aura-admin sessions revoke USERNAME
+```
+
+Passwords (10 to 72 bytes) are read from the terminal without echo, or from stdin when piped, and never from a flag (flags end up in the shell history and `ps`). Every change is written to `audit_log` with `details.actor = "cli"`. Ten wrong passwords in a row lock an account for 15 minutes (the answer is the usual "invalid username or password"); a password change or `disable` ends all the user's sessions.
+
+### Writing a migration
+
+Add `internal/store/migrations/0000N_name.sql` in goose format (`-- +goose Up` / `-- +goose Down`). Rules:
+
+- Forward only in practice: never edit a migration that has been applied anywhere.
+- Never ship a destructive change (drop or rename a column or table, tighten a constraint on existing rows) in the same release as the code that needs it. First release: add the new thing and make the code work with both. Next release: remove the old one.
+- Statements that need `CREATE`/`ALTER` run as `aura_migrator`, whose session is `aura_owner`, so the new tables get the right owner and `aura_app` gets its privileges by default privileges. A table `aura_app` must not change (like `audit_log`) needs an explicit `REVOKE` in the migration, guarded by `IF EXISTS (SELECT 1 FROM pg_roles ...)`.
+- Run `go test ./...`: the tests apply all migrations to a real PostgreSQL.
+
+### Roles and privileges
+
+Defined in `deploy/postgres/roles.sql` (applied by `install-postgres.sh`, and by the tests and the compose init script, so they all see the same privileges).
+
+| Role | Login | Can |
+|---|---|---|
+| `aura_owner` | no | owns the database and schema |
+| `aura_migrator` | password (`/etc/aura/migrate.env`) | runs migrations (every session is `aura_owner`) |
+| `aura_app` | peer: OS user `aura` via the unix socket, no password | SELECT/INSERT/UPDATE/DELETE on the tables; only INSERT and SELECT on `audit_log`; no DDL |
+| `aura_readonly` | password (`/etc/aura/readonly.env`) | SELECT, without password hashes and sessions |
+
+`pg_hba.conf` rejects everything not listed (`deploy/postgres/pg_hba.conf`). PostgreSQL listens on localhost and the unix socket only; port 5432 is not open in ufw.
+
+### Production: PostgreSQL on the VPS
+
+`deploy/install.sh` calls `deploy/postgres/install-postgres.sh` (idempotent): PGDG repository, `postgresql-18` by name (so `unattended-upgrades` brings minor releases only, never a new major), the config of `deploy/postgres/aura.conf` with memory sizes computed from the machine, roles, the migrator's password, pgBackRest, timers. `deploy/update.sh` builds `bin/migrate`, takes an incremental backup if a migration is pending, runs `migrate up`, and only then restarts the API; if either fails the old version keeps running.
+
+First owner, on the server:
+
+```bash
+aura-admin clinic create --name "..."
+aura-admin user create --clinic <id> --username ... --name "..." --role owner
+```
+
+(`/usr/local/bin/aura-admin` loads the API's `.env` and runs as the `aura` user.)
+
+To look at the data from your laptop, through an SSH tunnel to the unix socket (the database is not reachable from outside):
+
+```bash
+ssh -L 5433:/var/run/postgresql/.s.PGSQL.5432 root@YOUR_VPS_IP
+psql -h 127.0.0.1 -p 5433 -U aura_readonly aura     # password: /etc/aura/readonly.env
+```
+
+### Backups
+
+pgBackRest, stanza `aura`, with continuous WAL archiving (loss of at most about a minute, point-in-time recovery):
+
+- `repo1`: local disk `/var/lib/pgbackrest`, 2 full backups. Fast restore.
+- `repo2`: S3 in a **separate bucket** `aura-pg-backups` with its own keys (not the recordings' ones), 4 full backups (about four weeks of recovery), AES-256 encrypted. Put the keys in `/etc/aura/backup.env` (`BACKUP_S3_KEY`, `BACKUP_S3_SECRET`, optionally `BACKUP_S3_BUCKET`, `BACKUP_S3_ENDPOINT`) and run `install-postgres.sh` again. The script prints the encryption key once, and keeps it in `/etc/pgbackrest/pgbackrest.conf` (mode 600). **Save that key in your password manager: without it the backups in S3 are useless.**
+- Timers: full on Sunday 03:30, differential Monday to Saturday 03:30 (`aura-backup-*.timer`).
+- `aura-backup-check.timer` runs hourly: `pgbackrest check`, the age of the newest backup (over 26 h is an alarm) and `archive-push` errors. Alarms go to Telegram through the bot of the landing page: put `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_IDS` in `/etc/aura/alerts.env`. Also add `https://api.auravets.ru/health` to the landing page's external monitoring.
+
+### Restoring after losing the VPS (target: 30 to 60 minutes)
+
+1. New Debian/Ubuntu VPS, point the A record of `api.auravets.ru` at it, `ssh-copy-id`.
+2. `./scripts/deploy.sh` installs everything, including an empty cluster and the roles. Stop the API: `systemctl stop aura-server`.
+3. Put the old `/etc/aura/backup.env` (S3 keys) and the saved **encryption key** into `/etc/pgbackrest/pgbackrest.conf` (the `repo2-*` lines), as they were.
+4. Restore into the empty cluster:
+
+   ```bash
+   systemctl stop postgresql@18-main
+   rm -rf /var/lib/postgresql/18/main/*         # the cluster the installer just made
+   sudo -u postgres pgbackrest --stanza=aura --repo=2 --delta restore                  # latest state, with all archived WAL
+   # or to a point in time:  ... --type=time "--target=2026-12-05 14:30:00+03" --target-action=promote restore
+   systemctl start postgresql@18-main
+   ```
+
+5. `sudo -u postgres pgbackrest --stanza=aura --repo=2 info`, then `bin/migrate status`, then `systemctl start aura-server`, `curl https://api.auravets.ru/health`. Issue TLS with `certbot --nginx -d api.auravets.ru --redirect`.
+6. Take a fresh full backup: `/usr/local/sbin/aura-backup.sh full`.
+
+Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest backup from repo2 into a throwaway cluster on port 5499 under `/tmp`, counts the rows of every table, compares the goose version with the live database and deletes the cluster. Run it by hand once a month and before every release that changes the schema.
+
 ## Configuration
 
 | Variable        | Default                         | Description                          |
 |-----------------|---------------------------------|--------------------------------------|
 | `HTTP_ADDR`     | `:8080`                         | HTTP listen address                  |
+| `DATABASE_URL`  | required                        | PostgreSQL DSN of the API. Production: `postgres:///aura?host=/var/run/postgresql&user=aura_app`; local: `postgres://aura_app:dev@127.0.0.1:5432/aura?sslmode=disable` |
+| `DB_MAX_CONNS`  | `10`                            | Pool size                            |
+| `DATABASE_MIGRATE_URL` | required by `cmd/migrate` | DSN of `aura_migrator`; never given to the API |
+| `SESSION_TTL`   | `720h`                          | Lifetime of a login session          |
 | `LOG_LEVEL`     | `info`                          | Log level                            |
 | `ASR_URL`       | `http://127.0.0.1:8090`         | Python ASR worker                    |
 | `MAX_UPLOAD_BYTES` | `536870912`                  | Upload size limit                    |
@@ -220,8 +338,10 @@ S3_ENDPOINT=... S3_BUCKET=... S3_ACCESS_KEY=... S3_SECRET_KEY=... go run ./cmd/s
 
 ```bash
 make run        # start the Go API on the host
-make build      # build binary to bin/api
-make test       # run tests
+make build      # build bin/api, bin/migrate, bin/aura-admin
+make test       # run tests (needs Docker for testcontainers, or TEST_DATABASE_URL)
+make db-up      # start the local PostgreSQL
+make migrate    # apply migrations to it
 make lint       # run golangci-lint (requires golangci-lint)
 make docker-up  # build and start API + ASR in Docker
 make docker-down
@@ -230,7 +350,7 @@ make deploy     # rsync sources, build on the VPS, restart systemd
 
 ## Production (VPS + nginx)
 
-DNS for `api.aurameds.ru` must already point at the VPS. The Go process listens on `127.0.0.1:8080`; nginx terminates HTTP/TLS and reverse-proxies to it.
+DNS for `api.auravets.ru` must already point at the VPS. The Go process listens on `127.0.0.1:8080`; nginx terminates HTTP/TLS and reverse-proxies to it.
 
 ### 1. SSH access
 
@@ -244,7 +364,7 @@ ssh-copy-id root@YOUR_VPS_IP
 cp deploy/deploy.env.example deploy.env
 ```
 
-Set `DEPLOY_HOST` to `api.aurameds.ru` or the VPS IP if SSH should not rely on DNS.
+Set `DEPLOY_HOST` to `api.auravets.ru` or the VPS IP if SSH should not rely on DNS.
 
 ### 3. First deploy (and every later update)
 
@@ -253,7 +373,7 @@ Set `DEPLOY_HOST` to `api.aurameds.ru` or the VPS IP if SSH should not rely on D
 # or: make deploy
 ```
 
-The first run installs Go, nginx, certbot, a systemd unit (`aura-server` as user `aura`), and an nginx site. Later runs rsync the tree (they do not overwrite `/opt/aura-server/.env`), run `go build` on the server, and restart systemd.
+The first run installs Go, nginx, certbot, PostgreSQL (see "Database"), a systemd unit (`aura-server` as user `aura`), and an nginx site. Later runs rsync the tree (they do not overwrite `/opt/aura-server/.env`), run `go build` on the server, apply the migrations and restart systemd.
 
 Production env lives at `/opt/aura-server/.env` (`HTTP_ADDR=127.0.0.1:8080`).
 
@@ -262,14 +382,14 @@ Production env lives at `/opt/aura-server/.env` (`HTTP_ADDR=127.0.0.1:8080`).
 On the VPS, after nginx is serving port 80:
 
 ```bash
-ssh root@YOUR_VPS_IP 'certbot --nginx -d api.aurameds.ru'
+ssh root@YOUR_VPS_IP 'certbot --nginx -d api.auravets.ru --redirect'
 ```
 
 Then:
 
 ```bash
-curl -fsS https://api.aurameds.ru/health
-# {"status":"ok"}
+curl -fsS https://api.auravets.ru/health
+# {"status":"ok","db":"ok",...}
 ```
 
 Do not copy `deploy/nginx.conf` over the live site after certbot — certbot amends that file. Re-running `install.sh` leaves an existing TLS site alone.

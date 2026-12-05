@@ -12,7 +12,7 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DOMAIN="${DOMAIN:-api.aurameds.ru}"
+DOMAIN="${DOMAIN:-api.auravets.ru}"
 APP_USER="${APP_USER:-aura}"
 APP_DIR="${APP_DIR:-/opt/aura-server}"
 GO_VERSION="${GO_VERSION:-1.26.5}"
@@ -70,9 +70,16 @@ mkdir -p "${APP_DIR}/bin"
 if [[ ! -f "${APP_DIR}/.env" ]]; then
 	cp "${SCRIPT_DIR}/env.example" "${APP_DIR}/.env"
 fi
+# An .env from before PostgreSQL has no database setting: add it (unix socket, peer authentication).
+if ! grep -q '^DATABASE_URL=' "${APP_DIR}/.env"; then
+	printf '\nDATABASE_URL=postgres:///aura?host=/var/run/postgresql&user=aura_app\n' >>"${APP_DIR}/.env"
+fi
 chown -R "root:${APP_USER}" "${APP_DIR}"
 chmod 755 "${APP_DIR}"
 chmod 640 "${APP_DIR}/.env"
+
+echo "==> PostgreSQL"
+bash "${SCRIPT_DIR}/postgres/install-postgres.sh"
 
 echo "==> Installing systemd unit"
 cp "${SCRIPT_DIR}/aura-server.service" /etc/systemd/system/aura-server.service
@@ -102,12 +109,19 @@ fi
 echo
 echo "Bootstrap complete."
 echo
+echo "PostgreSQL listens on localhost and the unix socket only (port 5432 stays closed in ufw)."
+echo "Save the repo2 encryption key printed above in your password manager."
+echo
 echo "Next, from your laptop:"
 echo "  cp deploy/deploy.env.example deploy.env   # if you have not already"
 echo "  ./scripts/deploy.sh"
 echo
-echo "Then issue TLS on this server:"
-echo "  certbot --nginx -d ${DOMAIN}"
+echo "Then issue TLS on this server (the A record of ${DOMAIN} must point here first):"
+echo "  certbot --nginx -d ${DOMAIN} --redirect"
+echo
+echo "Then create the first clinic and its owner:"
+echo "  aura-admin clinic create --name \"...\""
+echo "  aura-admin user create --clinic <id> --username ... --name \"...\" --role owner"
 echo
 echo "Check:"
 echo "  curl -fsS https://${DOMAIN}/health"

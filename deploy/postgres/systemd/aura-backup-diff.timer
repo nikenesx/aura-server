@@ -1,0 +1,10 @@
+[Unit]
+Description=Aura PostgreSQL diff backup
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 03:30:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

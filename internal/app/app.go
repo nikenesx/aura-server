@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/nikenesx/aura-server/internal/appointments"
@@ -31,17 +32,20 @@ func Run() error {
 		return fmt.Errorf("setup logger: %w", err)
 	}
 
+	// ctx drives the background work (worker, sweepers). It is cancelled only
+	// after the HTTP server has stopped, so requests in flight can still finish.
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 
-	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
-		return fmt.Errorf("create data dir: %w", err)
-	}
-	db, err := store.Open(ctx, cfg.DBPath)
+	db, err := store.Open(ctx, cfg.DatabaseURL, store.PoolOptions{MaxConns: cfg.DBMaxConns})
 	if err != nil {
+		return fmt.Errorf("connect to the database: %w", err)
+	}
+	// The pool is closed last, once the worker and the sweepers are done with it.
+	defer db.Close()
+	if err := db.CheckSchema(ctx); err != nil {
 		return err
 	}
-	defer db.Close()
 	recordings := audio.NewS3(audio.S3Config{
 		Endpoint:  cfg.S3Endpoint,
 		Region:    cfg.S3Region,
@@ -62,21 +66,23 @@ func Run() error {
 	if err != nil {
 		return fmt.Errorf("setup auth: %w", err)
 	}
-	created, err := authService.Bootstrap(ctx, cfg.BootstrapUser, cfg.BootstrapPassword)
-	if err != nil {
-		return fmt.Errorf("create bootstrap account: %w", err)
-	}
-	if created {
-		slog.Warn("created the bootstrap account; replace it before real doctors use the service",
-			"username", cfg.BootstrapUser)
-	}
-	go sweepSessions(ctx, db)
-	go sweepUploads(ctx, db, recordings, cfg.UploadTTL)
+	var background sync.WaitGroup
+	background.Add(2)
+	go func() { defer background.Done(); sweepSessions(ctx, db) }()
+	go func() { defer background.Done(); sweepUploads(ctx, db, recordings, cfg.UploadTTL) }()
 
 	asr := transcribe.NewClient(cfg.ASRURL, cfg.ASRTimeout)
 	worker := jobs.NewWorker(db, recordings, asr)
 	worker.SetAudioURLTTL(cfg.ASRAudioURLTTL)
-	healthHandler := &health.Handler{ASROK: asr.Healthy, S3OK: health.Cached(30*time.Second, recordings.Ping)}
+	healthHandler := &health.Handler{
+		DBOK: func(ctx context.Context) bool {
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			return db.Ping(ctx) == nil
+		},
+		ASROK: asr.Healthy,
+		S3OK:  health.Cached(30*time.Second, recordings.Ping),
+	}
 	if cfg.LLMURL != "" {
 		model := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMTimeout)
 		worker.EnableCards(card.NewGenerator(model, card.VetAppointment))
@@ -98,10 +104,15 @@ func Run() error {
 	router := server.NewRouter(healthHandler, authService, appointmentsHandler)
 	srv := server.New(cfg, router)
 
-	if err := srv.Run(ctx); err != nil {
+	// Order matters: stop taking requests, then stop the worker and the
+	// sweepers, and only then (deferred) close the database pool.
+	err = srv.Run(ctx)
+	stop()
+	worker.Wait()
+	background.Wait()
+	if err != nil {
 		return fmt.Errorf("run server: %w", err)
 	}
-
 	return nil
 }
 

@@ -4,6 +4,10 @@
 // The database is the queue. Each stage takes the oldest appointment in its
 // statuses, so nothing is lost on restart and there is no queue to fill up;
 // the wake channels only cut the wait when new work arrives.
+//
+// Only one process may work the queue. While two API processes overlap during
+// a deploy, the worker holds a PostgreSQL advisory lock; the process without it
+// waits and tries again.
 package jobs
 
 import (
@@ -38,6 +42,7 @@ const (
 type Appointments interface {
 	Next(ctx context.Context, statuses ...store.Status) (store.Appointment, error)
 	ResetInterrupted(ctx context.Context) (int64, error)
+	AcquireWorkerLock(ctx context.Context) (*store.WorkerLock, bool, error)
 	SetStatus(ctx context.Context, id string, status store.Status, progress int) error
 	SetProgress(ctx context.Context, id string, progress int) error
 	SaveTranscript(ctx context.Context, id string, transcript, waveform json.RawMessage, durationSec float64) error
@@ -80,6 +85,12 @@ type Worker struct {
 
 	wakeTranscribe chan struct{}
 	wakeCards      chan struct{}
+	wg             sync.WaitGroup
+
+	// lockRetry is how often a worker without the lock tries again; lockCheck
+	// is how often the holder confirms it still has it.
+	lockRetry time.Duration
+	lockCheck time.Duration
 
 	busyMinDelay  time.Duration
 	busyMaxDelay  time.Duration
@@ -97,6 +108,8 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		audioURLTTL:    2 * time.Hour,
 		wakeTranscribe: make(chan struct{}, 1),
 		wakeCards:      make(chan struct{}, 1),
+		lockRetry:      10 * time.Second,
+		lockCheck:      10 * time.Second,
 		busyMinDelay:   2 * time.Second,
 		busyMaxDelay:   30 * time.Second,
 		busyGiveUp:     30 * time.Minute,
@@ -123,20 +136,92 @@ func (w *Worker) CardsEnabled() bool {
 	return w.cards != nil
 }
 
-// Start resumes what a restart interrupted and runs both stages until ctx ends.
+// Start takes the worker lock (waiting for it if another process has it),
+// resumes what a restart interrupted and runs both stages until ctx ends. It
+// returns at once; Wait blocks until the worker has stopped.
 func (w *Worker) Start(ctx context.Context) error {
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		w.supervise(ctx)
+	}()
+	return nil
+}
+
+// Wait blocks until the worker has stopped after ctx ended. Close the database after it.
+func (w *Worker) Wait() { w.wg.Wait() }
+
+func (w *Worker) supervise(ctx context.Context) {
+	waiting := false
+	for ctx.Err() == nil {
+		lock, ok, err := w.db.AcquireWorkerLock(ctx)
+		switch {
+		case err != nil:
+			if ctx.Err() == nil {
+				slog.Error("worker lock", "error", err)
+			}
+		case !ok:
+			if !waiting {
+				slog.Info("another process is the worker; waiting for its lock")
+				waiting = true
+			}
+		default:
+			waiting = false
+			w.serve(ctx, lock)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(w.lockRetry):
+		}
+	}
+}
+
+// serve runs the stages while this process holds the lock, and stops them if the lock is lost.
+func (w *Worker) serve(ctx context.Context, lock *store.WorkerLock) {
+	defer lock.Release()
+	slog.Info("worker lock acquired")
 	n, err := w.db.ResetInterrupted(ctx)
 	if err != nil {
-		return err
+		slog.Error("resume interrupted transcriptions", "error", err)
+		return
 	}
 	if n > 0 {
 		slog.Info("resuming interrupted transcriptions", "count", n)
 	}
-	go w.run(ctx, w.wakeTranscribe, w.transcribe, store.StatusQueued)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var stages sync.WaitGroup
+	stages.Add(1)
+	go func() {
+		defer stages.Done()
+		w.run(runCtx, w.wakeTranscribe, w.transcribe, store.StatusQueued)
+	}()
 	if w.cards != nil {
-		go w.run(ctx, w.wakeCards, w.makeCard, store.StatusRoles, store.StatusWritingCard)
+		stages.Add(1)
+		go func() {
+			defer stages.Done()
+			w.run(runCtx, w.wakeCards, w.makeCard, store.StatusRoles, store.StatusWritingCard)
+		}()
 	}
-	return nil
+
+	ticker := time.NewTicker(w.lockCheck)
+	defer ticker.Stop()
+loop:
+	for {
+		select {
+		case <-runCtx.Done():
+			break loop
+		case <-ticker.C:
+			if !lock.Alive(runCtx) && runCtx.Err() == nil {
+				slog.Error("worker lock lost; stopping until it is taken again")
+				break loop
+			}
+		}
+	}
+	cancel()
+	stages.Wait()
 }
 
 // Notify says a new recording is waiting. It never blocks.

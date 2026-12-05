@@ -38,14 +38,30 @@ func (s *Service) Require(next http.Handler) http.Handler {
 	})
 }
 
+type clinicView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// userView is what the desktop app sees. role and clinic are additions it ignores.
 type userView struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
+	ID          string     `json:"id"`
+	Username    string     `json:"username"`
+	DisplayName string     `json:"display_name"`
+	Role        string     `json:"role"`
+	Clinic      clinicView `json:"clinic"`
 }
 
 func view(u store.User) userView {
-	return userView{ID: u.ID, Username: u.Username, DisplayName: u.DisplayName}
+	return userView{
+		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Role: u.Role,
+		Clinic: clinicView{ID: u.ClinicID, Name: u.ClinicName},
+	}
+}
+
+// MetaFrom describes where a request came from.
+func MetaFrom(r *http.Request) Meta {
+	return Meta{IP: httpx.ClientIP(r), UserAgent: r.UserAgent()}
 }
 
 func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +73,7 @@ func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "username and password are required")
 		return
 	}
-	token, user, expires, err := s.Login(r.Context(), body.Username, body.Password)
+	token, user, expires, err := s.Login(r.Context(), body.Username, body.Password, MetaFrom(r))
 	if errors.Is(err, ErrInvalidCredentials) {
 		httpx.WriteError(w, http.StatusUnauthorized, "invalid username or password")
 		return
@@ -75,7 +91,8 @@ func (s *Service) HandleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) HandleLogout(w http.ResponseWriter, r *http.Request) {
-	if err := s.Logout(r.Context(), bearer(r)); err != nil {
+	user, _ := UserFrom(r.Context())
+	if err := s.Logout(r.Context(), bearer(r), user, MetaFrom(r)); err != nil {
 		slog.Error("logout", "error", err)
 	}
 	w.WriteHeader(http.StatusNoContent)
