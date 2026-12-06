@@ -1,0 +1,18 @@
+{
+  "success": true,
+  "data": {
+    "client": [
+      {
+        "client_id": 9,
+        "last_name": "Иванова",
+        "first_name": "Анна",
+        "middle_name": "Петровна",
+        "cell_phone": "+70000000000",
+        "pets": [
+          {"pet_id": 55, "alias": "Муся", "birthday": "2020-05-01", "sex": "female", "breed": "Британская", "pet_type_title": "Кошка", "owner_id": 9},
+          {"pet_id": 56, "alias": "Рекс", "birthday": "0000-00-00", "sex": "male", "breed": "", "pet_type_title": "Собака", "owner_id": 9}
+        ]
+      }
+    ]
+  }
+}

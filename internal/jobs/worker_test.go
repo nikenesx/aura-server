@@ -48,6 +48,7 @@ type fakeCards struct {
 	roles    atomic.Value
 	// progress, if set, is reported while the card is made.
 	progress []float64
+	patient  atomic.Value
 }
 
 func (f *fakeCards) Roles(_ context.Context, lines []card.Line) (map[string]string, error) {
@@ -57,9 +58,10 @@ func (f *fakeCards) Roles(_ context.Context, lines []card.Line) (map[string]stri
 	return map[string]string{"speaker_0": card.RoleDoctor, "speaker_1": card.RoleOwner}, nil
 }
 
-func (f *fakeCards) Make(_ context.Context, lines []card.Line, roles map[string]string, onProgress func(float64)) (*card.Card, error) {
+func (f *fakeCards) Make(_ context.Context, lines []card.Line, roles map[string]string, patient *card.Patient, onProgress func(float64)) (*card.Card, error) {
 	f.lines.Store(lines)
 	f.roles.Store(roles)
+	f.patient.Store(patient)
 	for _, p := range f.progress {
 		onProgress(p)
 	}
@@ -367,4 +369,56 @@ func TestScale(t *testing.T) {
 			t.Errorf("scale(%v, %d, %d) = %d, want %d", c.f, c.lo, c.hi, got, c.want)
 		}
 	}
+}
+
+func TestCardIsMadeWithTheLinkedPatient(t *testing.T) {
+	e := newEnv(t)
+	id := store.NewID()
+	pet := int64(55)
+	err := e.db.CreateAppointment(context.Background(), store.Appointment{
+		ID: id, ClinicID: e.clinicID, UserID: e.user.ID, CreatedAt: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC),
+		Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9, VMPatientID: &pet,
+		Patient: json.RawMessage(`{"vm_patient_id":55,"name":"Муся","owner_name":"Иванова Анна","birthday":"2020-05-01"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cards := &fakeCards{}
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(cards)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+
+	p, _ := cards.patient.Load().(*card.Patient)
+	if p == nil || p.Name != "Муся" || p.VMPatientID != 55 || p.Birthday != "2020-05-01" {
+		t.Fatalf("the generator got %+v", p)
+	}
+	if !p.At.Equal(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("the age must be counted at the time of the visit, got %v", p.At)
+	}
+	cancel()
+	w.Wait()
+}
+
+func TestCardWithoutPatientGetsNil(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	cards := &fakeCards{}
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(cards)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if p, _ := cards.patient.Load().(*card.Patient); p != nil {
+		t.Fatalf("expected no patient, got %+v", p)
+	}
+	cancel()
+	w.Wait()
 }

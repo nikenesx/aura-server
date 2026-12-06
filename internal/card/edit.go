@@ -31,6 +31,8 @@ type EditField struct {
 	Value   *string `json:"value"`
 	Sources []int   `json:"sources"`
 	Items   []Item  `json:"items"`
+	// Origin is read back from a stored card; ApplyEdit ignores what a client sends.
+	Origin string `json:"origin"`
 }
 
 // ApplyEdit lays the doctor's values over base and returns the card to store.
@@ -61,6 +63,7 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 		for _, f := range section.Fields {
 			fv := current[f.Key]
 			fv.Key, fv.Title, fv.List = f.Key, f.Title, f.List
+			was := fv.Value
 			if e, ok := byKey[f.Key]; ok {
 				fv.Value, fv.Sources, fv.Items = nil, nil, nil
 				if f.List {
@@ -75,6 +78,10 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 						fv.Sources = cleanSources(e.Sources, phrases)
 					}
 				}
+			}
+			// A value the doctor changed is theirs now, not the clinic record's.
+			if fv.Origin != "" && (was == nil || fv.Value == nil || *was != *fv.Value) {
+				fv.Origin = ""
 			}
 			sv.Fields = append(sv.Fields, fv)
 		}
@@ -121,7 +128,7 @@ func Decode(raw []byte) (*Card, error) {
 			e := byKey[f.Key]
 			sv.Fields = append(sv.Fields, FieldValue{
 				Key: f.Key, Title: f.Title, List: f.List,
-				Value: e.Value, Sources: e.Sources, Items: e.Items,
+				Value: e.Value, Sources: e.Sources, Items: e.Items, Origin: e.Origin,
 			})
 		}
 		c.Sections = append(c.Sections, sv)

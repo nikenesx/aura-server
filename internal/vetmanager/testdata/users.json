@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "data": {
+    "totalCount": 2,
+    "user": [
+      {"id": 7, "last_name": "Петров", "first_name": "Пётр", "middle_name": "Петрович", "login": "petrov", "nickname": "Петров П.", "is_active": 1,
+       "position": {"id": 1, "title": "Ветеринарный врач"}, "email": "x@example.invalid"},
+      {"id": 8, "last_name": "Сидорова", "first_name": "Мария", "middle_name": "", "login": "sidorova", "is_active": 0, "position": null}
+    ]
+  }
+}

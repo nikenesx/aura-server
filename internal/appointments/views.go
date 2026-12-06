@@ -21,6 +21,8 @@ type summaryView struct {
 	Species     string       `json:"species,omitempty"`
 	OwnerName   string       `json:"owner_name,omitempty"`
 	Diagnosis   string       `json:"diagnosis,omitempty"`
+	// The VetManager patient the recording is linked to, when it is.
+	VMPatientID *int64 `json:"vm_patient_id,omitempty"`
 }
 
 // detailView is everything the appointment screen shows. JSON documents pass
@@ -41,6 +43,10 @@ type detailView struct {
 	Card         json.RawMessage `json:"card"`
 	CardEditedAt *time.Time      `json:"card_edited_at"`
 	CardError    string          `json:"card_error,omitempty"`
+	// The VetManager visit and patient, and the patient header taken from it.
+	VMAdmissionID *int64          `json:"vm_admission_id"`
+	VMPatientID   *int64          `json:"vm_patient_id"`
+	Patient       json.RawMessage `json:"patient"`
 }
 
 func detail(a store.Appointment) detailView {
@@ -60,6 +66,10 @@ func detail(a store.Appointment) detailView {
 		Card:         orNull(a.Card),
 		CardEditedAt: a.CardEditedAt,
 		CardError:    a.CardError,
+
+		VMAdmissionID: a.VMAdmissionID,
+		VMPatientID:   a.VMPatientID,
+		Patient:       orNull(a.Patient),
 	}
 }
 
@@ -75,6 +85,7 @@ func summary(a store.Appointment) summaryView {
 		CardError:   a.CardError,
 	}
 	v.PetName, v.Species, v.OwnerName, v.Diagnosis = a.PetName, a.Species, a.OwnerName, a.Diagnosis
+	v.VMPatientID = a.VMPatientID
 	return v
 }
 

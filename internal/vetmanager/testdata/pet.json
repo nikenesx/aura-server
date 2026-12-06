@@ -1,0 +1,20 @@
+{
+  "success": true,
+  "message": "Record Retrieved Successfully",
+  "data": {
+    "totalCount": 1,
+    "pet": {
+      "id": 55,
+      "alias": "Муся",
+      "birthday": "2020-05-01",
+      "sex": "female",
+      "weight": "4.5000000000",
+      "note": "",
+      "status": "alive",
+      "owner_id": 9,
+      "breed": {"id": 3, "pet_type_id": 2, "title": "Британская короткошёрстная"},
+      "type": {"id": 2, "title": "Кошка", "type": "cat"},
+      "owner": {"id": 9, "last_name": "Иванова", "first_name": "Анна", "middle_name": "Петровна", "cell_phone": "+70000000000"}
+    }
+  }
+}

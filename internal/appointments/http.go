@@ -24,6 +24,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/httpx"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/store"
+	"github.com/nikenesx/aura-server/internal/vetmanager"
 )
 
 const (
@@ -41,6 +42,14 @@ type Store interface {
 	FinishUpload(ctx context.Context, id, userID string) error
 	DeleteUploading(ctx context.Context, id, userID string) error
 	Audit(ctx context.Context, e store.Event) error
+	SetPatient(ctx context.Context, id, userID string, admissionID, patientID *int64, patient json.RawMessage) error
+	SaveCardOnly(ctx context.Context, id string, card json.RawMessage) error
+}
+
+// Patients links a recording to the clinic's VetManager record. Nil when the
+// server has no VetManager integration.
+type Patients interface {
+	Link(ctx context.Context, user store.User, admissionID, patientID int64) (vetmanager.Link, error)
 }
 
 type Worker interface {
@@ -64,6 +73,8 @@ type Handler struct {
 	db     Store
 	audio  audio.Store
 	worker Worker
+	// Patients is optional: without it vm_* ids in a request are refused.
+	Patients Patients
 	// MaxUpload caps one recording. UploadTimeout is how long a legacy
 	// multipart upload may take, far past the server's default read deadline.
 	MaxUpload     int64
@@ -92,6 +103,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/v1/appointments", h.List)
 	r.Get("/v1/appointments/{id}", h.Get)
 	r.Put("/v1/appointments/{id}/card", h.SaveCard)
+	r.Put("/v1/appointments/{id}/patient", h.SetPatient)
 	r.Post("/v1/appointments/{id}/card/regenerate", h.Regenerate)
 	r.Get("/v1/appointments/{id}/audio", h.Audio)
 	r.Post("/v1/appointments/{id}/upload/parts", h.UploadParts)
@@ -122,6 +134,10 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		Filename    string `json:"filename"`
 		SizeBytes   int64  `json:"size_bytes"`
 		ContentType string `json:"content_type"`
+		// The VetManager visit or patient this recording is about, when the
+		// doctor started it from the schedule or a patient search.
+		VMAdmissionID int64 `json:"vm_admission_id"`
+		VMPatientID   int64 `json:"vm_patient_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"filename\", \"size_bytes\"}")
@@ -146,6 +162,25 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		contentType = "application/octet-stream"
 	}
 
+	// Resolve the patient before anything is created in S3. A VetManager that
+	// does not answer must not stop a doctor from recording: the recording goes
+	// ahead unlinked and the app can link it later.
+	var link *vetmanager.Link
+	wantLink := req.VMAdmissionID != 0 || req.VMPatientID != 0
+	if wantLink {
+		l, err := h.link(r.Context(), user, req.VMAdmissionID, req.VMPatientID)
+		switch {
+		case err == nil:
+			link = &l
+		case errors.Is(err, vetmanager.ErrUnavailable), errors.Is(err, vetmanager.ErrUnauthorized),
+			errors.Is(err, context.DeadlineExceeded):
+			slog.Warn("recording without its patient: vetmanager did not answer", "error", err)
+		default:
+			vetmanager.WriteError(w, err)
+			return
+		}
+	}
+
 	id := store.NewID()
 	key := audio.Key(id, ext)
 	uploadID, err := h.audio.CreateUpload(r.Context(), key, contentType)
@@ -154,7 +189,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadGateway, "storage is unavailable")
 		return
 	}
-	err = h.db.CreateAppointment(r.Context(), store.Appointment{
+	appt := store.Appointment{
 		ID:          id,
 		ClinicID:    user.ClinicID,
 		UserID:      user.ID,
@@ -165,19 +200,118 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		Status:      store.StatusUploading,
 		UploadID:    uploadID,
 		ContentType: contentType,
-	})
+	}
+	if link != nil {
+		appt.VMAdmissionID, appt.VMPatientID, appt.Patient = link.AdmissionID, &link.PatientID, link.Snapshot
+	}
+	err = h.db.CreateAppointment(r.Context(), appt)
 	if err != nil {
 		_ = h.audio.AbortUpload(context.WithoutCancel(r.Context()), key, uploadID)
 		slog.Error("create appointment", "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	h.audit(r, user, "upload_create", id, map[string]any{"filename": filename, "size_bytes": req.SizeBytes})
-	httpx.WriteJSON(w, http.StatusCreated, map[string]any{
+	details := map[string]any{"filename": filename, "size_bytes": req.SizeBytes}
+	if link != nil {
+		details["vm_patient_id"] = link.PatientID
+		if link.AdmissionID != nil {
+			details["vm_admission_id"] = *link.AdmissionID
+		}
+	}
+	h.audit(r, user, "upload_create", id, details)
+	resp := map[string]any{
 		"id":         id,
 		"part_size":  h.PartSize,
 		"part_count": h.partCount(req.SizeBytes),
-	})
+	}
+	if wantLink {
+		resp["patient_linked"] = link != nil
+	}
+	httpx.WriteJSON(w, http.StatusCreated, resp)
+}
+
+// link asks VetManager about the patient; the answer is limited to what Patients allows.
+func (h *Handler) link(ctx context.Context, user store.User, admissionID, patientID int64) (vetmanager.Link, error) {
+	if h.Patients == nil {
+		return vetmanager.Link{}, vetmanager.ErrNotConnected
+	}
+	return h.Patients.Link(ctx, user, admissionID, patientID)
+}
+
+// SetPatient links an appointment to a VetManager visit or patient, or unlinks
+// it when the body names neither. A card nobody has edited gets the patient's
+// header at once; an edited one is left alone (the doctor can regenerate it).
+func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
+	a, ok := h.find(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		VMAdmissionID int64 `json:"vm_admission_id"`
+		VMPatientID   int64 `json:"vm_patient_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"vm_admission_id\"} or {\"vm_patient_id\"}, or {} to unlink")
+		return
+	}
+	user, _ := auth.UserFrom(r.Context())
+
+	if req.VMAdmissionID == 0 && req.VMPatientID == 0 {
+		if err := h.db.SetPatient(r.Context(), a.ID, user.ID, nil, nil, nil); err != nil {
+			slog.Error("unlink patient", "id", a.ID, "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		h.audit(r, user, "patient_unlink", a.ID, nil)
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"patient": nil, "card_updated": false})
+		return
+	}
+
+	link, err := h.link(r.Context(), user, req.VMAdmissionID, req.VMPatientID)
+	if err != nil {
+		vetmanager.WriteError(w, err)
+		return
+	}
+	if err := h.db.SetPatient(r.Context(), a.ID, user.ID, link.AdmissionID, &link.PatientID, link.Snapshot); err != nil {
+		slog.Error("link patient", "id", a.ID, "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	details := map[string]any{"vm_patient_id": link.PatientID}
+	if link.AdmissionID != nil {
+		details["vm_admission_id"] = *link.AdmissionID
+	}
+	h.audit(r, user, "patient_link", a.ID, details)
+
+	updated := false
+	if len(a.Card) > 0 && a.CardEditedAt == nil {
+		updated = h.applyPatientToCard(r.Context(), a, link.Snapshot)
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"patient": json.RawMessage(link.Snapshot), "card_updated": updated})
+}
+
+// applyPatientToCard lays the patient's header over a finished card.
+func (h *Handler) applyPatientToCard(ctx context.Context, a store.Appointment, snapshot json.RawMessage) bool {
+	var p card.Patient
+	if err := json.Unmarshal(snapshot, &p); err != nil {
+		return false
+	}
+	p.At = a.CreatedAt
+	c, err := card.Decode(a.Card)
+	if err != nil {
+		slog.Error("decode stored card", "id", a.ID, "error", err)
+		return false
+	}
+	card.ApplyPatient(c, &p)
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return false
+	}
+	if err := h.db.SaveCardOnly(ctx, a.ID, raw); err != nil {
+		slog.Error("save card header", "id", a.ID, "error", err)
+		return false
+	}
+	return true
 }
 
 // createLegacy takes a multipart "file" field and streams it into S3: a long

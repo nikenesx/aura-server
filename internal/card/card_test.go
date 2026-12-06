@@ -84,7 +84,7 @@ func field(t *testing.T, c *Card, key string) FieldValue {
 
 func TestMakeFillsTemplate(t *testing.T) {
 	m := &fakeModel{reply: reply}
-	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil)
+	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestInventedItemsWithBogusSourcesAreDropped(t *testing.T) {
 		{"text":"Повторный осмотр через 10–14 дней","sources":[1]}
 	]}`
 	m := &fakeModel{reply: reply}
-	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil)
+	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestInventedNameIsDropped(t *testing.T) {
 		"owner_name":{"value":"Иванова Анна Сергеевна","sources":[0]},
 		"pet_name":{"value":"Муся","sources":[1]},
 		"age":{"value":"9 мес.","sources":[1]}}`
-	c, err := newTestGenerator(&fakeModel{reply: reply}).Make(context.Background(), lines, nil, nil)
+	c, err := newTestGenerator(&fakeModel{reply: reply}).Make(context.Background(), lines, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,7 @@ func TestPlaceholderValuesAreEmpty(t *testing.T) {
 	lines := []Line{{Speaker: "speaker_0", Text: "Температуру измерить не удалось."}}
 	reply := `{"temperature":{"value":"null","sources":[0]},"weight":{"value":" — ","sources":[0]},
 		"recommendations":[{"text":"null","sources":[0]}]}`
-	c, err := newTestGenerator(&fakeModel{reply: reply}).Make(context.Background(), lines, nil, nil)
+	c, err := newTestGenerator(&fakeModel{reply: reply}).Make(context.Background(), lines, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +228,7 @@ func TestQuotesSource(t *testing.T) {
 
 func TestPromptNumbersPhrasesAndListsFields(t *testing.T) {
 	m := &fakeModel{reply: reply}
-	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil); err != nil {
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(m.messages[1].Content, "[2] speaker_0: Преднизолон") {
@@ -303,7 +303,7 @@ func TestTemplateKeysAreUnique(t *testing.T) {
 
 func TestMakeRetriesWhileUnavailable(t *testing.T) {
 	m := &fakeModel{reply: reply, failures: 2, err: llm.ErrUnavailable}
-	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil); err != nil {
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if m.calls != 3 {
@@ -313,14 +313,14 @@ func TestMakeRetriesWhileUnavailable(t *testing.T) {
 
 func TestMakeFailsFastOnOtherErrors(t *testing.T) {
 	m := &fakeModel{failures: 5, err: errors.New("context too long")}
-	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil); err == nil || m.calls != 1 {
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil); err == nil || m.calls != 1 {
 		t.Fatalf("err=%v calls=%d", err, m.calls)
 	}
 }
 
 func TestEmptyTranscriptSkipsModel(t *testing.T) {
 	m := &fakeModel{}
-	c, err := newTestGenerator(m).Make(context.Background(), nil, nil, nil)
+	c, err := newTestGenerator(m).Make(context.Background(), nil, nil, nil, nil)
 	if err != nil || m.calls != 0 || !strings.Contains(c.Text, "Диагноз: —") {
 		t.Fatalf("err=%v calls=%d text=%q", err, m.calls, c.Text)
 	}
@@ -347,7 +347,7 @@ func TestFieldJSONShape(t *testing.T) {
 func TestKnownRolesAreFixedInSchema(t *testing.T) {
 	m := &fakeModel{reply: reply}
 	roles := map[string]string{"speaker_0": RoleDoctor}
-	if _, err := newTestGenerator(m).Make(context.Background(), lines, roles, nil); err != nil {
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, roles, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(m.schema)
@@ -378,7 +378,7 @@ func TestKnownRolesAreFixedInSchema(t *testing.T) {
 func TestCardProgressStaysBelowDone(t *testing.T) {
 	m := &fakeModel{reply: reply}
 	var seen []float64
-	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, func(f float64) { seen = append(seen, f) }); err != nil {
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, func(f float64) { seen = append(seen, f) }); err != nil {
 		t.Fatal(err)
 	}
 	if len(seen) == 0 {
@@ -418,5 +418,45 @@ func TestRolesExcerptKeepsLateSpeakers(t *testing.T) {
 	}
 	if !strings.Contains(got, "[100] speaker_1: поздний владелец") || !strings.Contains(got, "...") {
 		t.Fatalf("late speaker missing:\n%s", got)
+	}
+}
+
+func TestMakeUsesTheClinicsRecordForTheHeader(t *testing.T) {
+	m := &fakeModel{reply: reply}
+	patient := &Patient{
+		VMPatientID: 55, Name: "Муся", Species: "Кошка", Sex: "female", OwnerName: "Иванова Анна Петровна",
+		Birthday: "2020-05-01", At: time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC),
+	}
+	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, patient, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := m.messages[1].Content
+	for _, want := range []string{"кличка — Муся", "вид — Кошка", "владелец — Иванова Анна Петровна"} {
+		if !strings.Contains(user, want) {
+			t.Errorf("the model was not told %q", want)
+		}
+	}
+	// The model's guess at the owner is replaced by the record's name, with no phrase to cite.
+	if f := field(t, c, "owner_name"); *f.Value != "Иванова Анна Петровна" || f.Origin != OriginVetManager || len(f.Sources) != 0 {
+		t.Fatalf("owner_name: %+v", f)
+	}
+	if f := field(t, c, "species"); f.Value == nil || *f.Value != "Кошка" {
+		t.Fatalf("species comes from the record when the model had nothing: %+v", f)
+	}
+	// What the conversation alone can tell is still the model's.
+	if f := field(t, c, "complaints"); f.Origin != "" || len(f.Sources) == 0 {
+		t.Fatalf("complaints: %+v", f)
+	}
+	if strings.Contains(user, "2020") {
+		t.Error("the birthday must not reach the model")
+	}
+
+	plain := &fakeModel{reply: reply}
+	if _, err := newTestGenerator(plain).Make(context.Background(), lines, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(plain.messages[1].Content, "медицинской информационной системы") {
+		t.Error("no patient, no block")
 	}
 }

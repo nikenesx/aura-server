@@ -49,7 +49,7 @@ func TestLiveCard(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("roles in %.1fs: %v", time.Since(started).Seconds(), roles)
-	c, err := g.Make(context.Background(), lines, roles, nil)
+	c, err := g.Make(context.Background(), lines, roles, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

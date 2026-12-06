@@ -24,6 +24,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/store/storetest"
+	"github.com/nikenesx/aura-server/internal/vetmanager"
 )
 
 func TestMain(m *testing.M) { os.Exit(storetest.Run(m)) }
@@ -47,7 +48,7 @@ func (fakeCards) Roles(context.Context, []card.Line) (map[string]string, error) 
 	return map[string]string{"speaker_0": card.RoleDoctor, "speaker_1": card.RoleOwner}, nil
 }
 
-func (fakeCards) Make(context.Context, []card.Line, map[string]string, func(float64)) (*card.Card, error) {
+func (fakeCards) Make(context.Context, []card.Line, map[string]string, *card.Patient, func(float64)) (*card.Card, error) {
 	return card.Decode([]byte(`{"template":"vet_appointment_v1","roles":{"speaker_0":"doctor","speaker_1":"owner"},
 		"sections":[{"fields":[{"key":"pet_name","value":"Муся","sources":[1]}]}]}`))
 }
@@ -62,6 +63,13 @@ type api struct {
 }
 
 func newAPI(t *testing.T, maxUpload int64) *api {
+	t.Helper()
+	return newAPIWith(t, maxUpload, nil)
+}
+
+// newAPIWith builds the API; vm, when set, makes the VetManager registry (the
+// default one has no key and so no clinic is connected).
+func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager.Registry) *api {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -92,7 +100,12 @@ func newAPI(t *testing.T, maxUpload int64) *api {
 	// Tiny parts keep the multipart tests short.
 	h.PartSize = 4
 
-	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h))
+	registry := vetmanager.NewRegistry(db, nil)
+	if vm != nil {
+		registry = vm(db)
+	}
+	h.Patients = registry
+	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, vetmanager.NewHandler(registry, db)))
 	t.Cleanup(srv.Close)
 	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID}
 }

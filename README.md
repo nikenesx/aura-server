@@ -168,6 +168,39 @@ python evaluate.py reference.json result.json     # WER, cpWER, DER against a ha
 
 A reference is `{"segments": [{"start", "end", "speaker", "text"}]}`. Write numbers the way GigaAM does (digits), or WER counts the difference as errors.
 
+## VetManager
+
+A clinic that works in VetManager (the veterinary information system) can connect it. A doctor then sees their own schedule in Aura, starts a recording from a booked visit, and the card's header (owner, pet, species, breed, sex, age) is filled from the clinic's record instead of the conversation. Aura only reads; it writes nothing to VetManager and keeps no copy of its data.
+
+**What is stored:** per clinic the domain and the REST API key, sealed with AES-256-GCM under `INTEGRATIONS_KEY` (never in plain text, never in logs or the audit log); per doctor their VetManager employee id; per recording the VetManager visit and patient ids and a snapshot of the patient's header (names, species, breed, sex, birthday). Phones, addresses and balances are never read into Aura's types. The patient's medical history is shown to the doctor but never sent to the LLM; the model sees only the header.
+
+**Connecting a clinic** (on the server, with `INTEGRATIONS_KEY` set to the API's value; the clinic's admin makes the key in VetManager under Settings → Integration with services → Rest Api):
+
+```bash
+aura-admin vetmanager connect --clinic <clinic id> --domain medvezo52   # asks for the key; checks it before saving
+aura-admin vetmanager users --clinic <clinic id>                        # VetManager employees; ? marks a guess
+aura-admin vetmanager map ivanova 7                                     # Aura account ivanova = VetManager employee 7
+aura-admin vetmanager unmap ivanova
+aura-admin vetmanager disconnect --clinic <clinic id>                   # erases the stored key
+```
+
+`--domain` is the clinic's name in VetManager (`medvezo52` for `medvezo52.vetmanager2.ru`). The server finds the real address through VetManager's own lookup and refuses hosts outside `vetmanager.ru`, `vetmanager2.ru` and `vetmanager.cloud`. A running API notices a change from the command line within a minute.
+
+**API** (all need a login):
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/vetmanager/status` | `{"connected", "linked"}`: whether the clinic is connected and this doctor is linked |
+| `GET /v1/vetmanager/schedule?date=YYYY-MM-DD` | the doctor's visits that day: time, length, status, patient, owner, and `appointment_id` if already recorded |
+| `GET /v1/vetmanager/patients?query=` | patients by pet name, owner or phone (2 to 100 characters) |
+| `GET /v1/vetmanager/patients/{id}` | one patient's header |
+| `POST /v1/appointments` with `vm_admission_id` or `vm_patient_id` | starts a recording linked to the visit or patient; the answer has `patient_linked` |
+| `PUT /v1/appointments/{id}/patient` | `{"vm_admission_id"}`, `{"vm_patient_id"}` or `{}` to unlink; an unedited card gets the header at once |
+
+If VetManager does not answer when a recording starts, the recording goes ahead unlinked (`patient_linked: false`) and can be linked later. Fields of the card filled from VetManager carry `"origin": "vetmanager"` and no `sources`; editing one makes it the doctor's own. Reading a patient's record and searching are written to the audit log (never the search words).
+
+`go run ./cmd/vmcheck` (with `VM_DOMAIN`, `VM_API_KEY`) probes a clinic's VetManager and prints the shape of its answers, never the values.
+
 ## Recordings in S3
 
 Audio never passes through the API. The desktop app uploads it straight to the bucket in parts, and the ASR service downloads it by a temporary link.
@@ -303,6 +336,7 @@ Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest 
 | `DB_MAX_CONNS`  | `10`                            | Pool size                            |
 | `DATABASE_MIGRATE_URL` | required by `cmd/migrate` | DSN of `aura_migrator`; never given to the API |
 | `SESSION_TTL`   | `720h`                          | Lifetime of a login session          |
+| `INTEGRATIONS_KEY` | empty                        | base64 of 32 bytes (`openssl rand -base64 32`); encrypts clinics' VetManager API keys. Empty disables the integration |
 | `LOG_LEVEL`     | `info`                          | Log level                            |
 | `ASR_URL`       | `http://127.0.0.1:8090`         | Python ASR worker                    |
 | `MAX_UPLOAD_BYTES` | `536870912`                  | Upload size limit                    |

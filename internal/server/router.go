@@ -7,9 +7,10 @@ import (
 	"github.com/nikenesx/aura-server/internal/appointments"
 	"github.com/nikenesx/aura-server/internal/auth"
 	"github.com/nikenesx/aura-server/internal/health"
+	"github.com/nikenesx/aura-server/internal/vetmanager"
 )
 
-func NewRouter(healthHandler *health.Handler, authService *auth.Service, appointmentsHandler *appointments.Handler) http.Handler {
+func NewRouter(healthHandler *health.Handler, authService *auth.Service, appointmentsHandler *appointments.Handler, vm *vetmanager.Handler) http.Handler {
 	r := chi.NewRouter()
 
 	for _, mw := range middlewareStack() {
@@ -24,6 +25,7 @@ func NewRouter(healthHandler *health.Handler, authService *auth.Service, appoint
 		r.Post("/v1/auth/logout", authService.HandleLogout)
 		r.Get("/v1/auth/me", authService.HandleMe)
 		appointmentsHandler.Routes(r)
+		vm.Routes(r)
 	})
 
 	return r

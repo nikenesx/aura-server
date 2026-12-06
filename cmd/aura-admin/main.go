@@ -8,6 +8,11 @@
 //	aura-admin user passwd <username>
 //	aura-admin user disable|enable <username>
 //	aura-admin sessions revoke <username>
+//	aura-admin vetmanager connect --clinic <id> --domain <name> [--tz Europe/Moscow]
+//	aura-admin vetmanager disconnect --clinic <id>
+//	aura-admin vetmanager users --clinic <id>
+//	aura-admin vetmanager map <username> <vm user id>
+//	aura-admin vetmanager unmap <username>
 //
 // It connects with DATABASE_URL, like the API. Passwords are read from the
 // terminal without echo, or from standard input when it is piped; never from a
@@ -42,8 +47,14 @@ const usage = `usage:
   aura-admin user disable USERNAME
   aura-admin user enable USERNAME
   aura-admin sessions revoke USERNAME
+  aura-admin vetmanager connect --clinic ID --domain NAME [--tz ZONE]   (the REST API key is read from the terminal or stdin)
+  aura-admin vetmanager disconnect --clinic ID
+  aura-admin vetmanager users --clinic ID
+  aura-admin vetmanager map USERNAME VM_USER_ID
+  aura-admin vetmanager unmap USERNAME
 
-DATABASE_URL must be set. Passwords are read from the terminal or from stdin.`
+DATABASE_URL must be set. Passwords are read from the terminal or from stdin.
+The vetmanager commands also need INTEGRATIONS_KEY, the same as the API's.`
 
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdin, os.Stdout); err != nil {
@@ -100,6 +111,16 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return c.userSetActive(rest, true)
 	case "sessions revoke":
 		return c.sessionsRevoke(rest)
+	case "vetmanager connect":
+		return c.vetmanagerConnect(rest)
+	case "vetmanager disconnect":
+		return c.vetmanagerDisconnect(rest)
+	case "vetmanager users":
+		return c.vetmanagerUsers(rest)
+	case "vetmanager map":
+		return c.vetmanagerMap(rest)
+	case "vetmanager unmap":
+		return c.vetmanagerUnmap(rest)
 	default:
 		return fmt.Errorf("unknown command %q\n%s", group+" "+cmd, usage)
 	}

@@ -59,17 +59,23 @@ type Appointment struct {
 	Species   string
 	OwnerName string
 	Diagnosis string
+	// The VetManager visit and patient this recording belongs to, when linked.
+	VMAdmissionID *int64
+	VMPatientID   *int64
+	// Patient is the header snapshot taken from VetManager when the appointment
+	// started (content table; nil in the history list).
+	Patient json.RawMessage
 }
 
 // The content columns are NULL in the history list: it never needs the bulk of a row.
 const appointmentColumns = `a.id, a.clinic_id, a.user_id, a.created_at, a.updated_at, a.filename, a.audio_key, a.audio_bytes,
 	COALESCE(a.duration_sec, 0), a.status, a.progress, a.error, %s, a.card_edited_at, a.card_error,
 	COALESCE(a.upload_id, ''), a.content_type, COALESCE(a.pet_name, ''), COALESCE(a.species, ''),
-	COALESCE(a.owner_name, ''), COALESCE(a.diagnosis, '')`
+	COALESCE(a.owner_name, ''), COALESCE(a.diagnosis, ''), a.vm_admission_id, a.vm_patient_id`
 
 const (
-	withContent = `c.transcript, c.roles, c.waveform, c.card_generated, c.card`
-	noContent   = `NULL::jsonb, NULL::jsonb, NULL::jsonb, NULL::jsonb, NULL::jsonb`
+	withContent = `c.transcript, c.roles, c.waveform, c.card_generated, c.card, c.patient`
+	noContent   = `NULL::jsonb, NULL::jsonb, NULL::jsonb, NULL::jsonb, NULL::jsonb, NULL::jsonb`
 )
 
 func columns(content string) string {
@@ -81,8 +87,9 @@ func scanAppointment(row pgx.Row) (Appointment, error) {
 	var status string
 	err := row.Scan(&a.ID, &a.ClinicID, &a.UserID, &a.CreatedAt, &a.UpdatedAt, &a.Filename, &a.AudioKey, &a.AudioBytes,
 		&a.DurationSec, &status, &a.Progress, &a.Error,
-		&a.Transcript, &a.Roles, &a.Waveform, &a.CardGenerated, &a.Card,
-		&a.CardEditedAt, &a.CardError, &a.UploadID, &a.ContentType, &a.PetName, &a.Species, &a.OwnerName, &a.Diagnosis)
+		&a.Transcript, &a.Roles, &a.Waveform, &a.CardGenerated, &a.Card, &a.Patient,
+		&a.CardEditedAt, &a.CardError, &a.UploadID, &a.ContentType, &a.PetName, &a.Species, &a.OwnerName, &a.Diagnosis,
+		&a.VMAdmissionID, &a.VMPatientID)
 	if err != nil {
 		return Appointment{}, mapErr(err)
 	}
@@ -126,13 +133,14 @@ func (s *DB) CreateAppointment(ctx context.Context, a Appointment) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx,
 			`INSERT INTO appointments (id, clinic_id, user_id, created_at, updated_at, filename, audio_key, audio_bytes,
-			                           status, progress, upload_id, content_type)
-			 VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, 0, $9, $10)`,
-			a.ID, a.ClinicID, a.UserID, a.CreatedAt, a.Filename, a.AudioKey, a.AudioBytes, string(a.Status), uploadID, a.ContentType)
+			                           status, progress, upload_id, content_type, vm_admission_id, vm_patient_id)
+			 VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12)`,
+			a.ID, a.ClinicID, a.UserID, a.CreatedAt, a.Filename, a.AudioKey, a.AudioBytes, string(a.Status), uploadID, a.ContentType,
+			a.VMAdmissionID, a.VMPatientID)
 		if err != nil {
 			return mapErr(err)
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO appointment_content (appointment_id) VALUES ($1)`, a.ID)
+		_, err = tx.Exec(ctx, `INSERT INTO appointment_content (appointment_id, patient) VALUES ($1, $2)`, a.ID, nullJSON(a.Patient))
 		return mapErr(err)
 	})
 }
@@ -343,6 +351,70 @@ func (s *DB) RestartCard(ctx context.Context, id, userID string, progress int) e
 		 WHERE id = $1 AND user_id = $2 AND status = $5
 		   AND EXISTS (SELECT 1 FROM appointment_content c WHERE c.appointment_id = appointments.id AND c.transcript IS NOT NULL)`,
 		id, userID, string(StatusWritingCard), progress, string(StatusDone))
+}
+
+// SetPatient links an appointment to a VetManager patient (and visit), or
+// unlinks it when the ids and the snapshot are nil. The appointment must be the
+// user's.
+func (s *DB) SetPatient(ctx context.Context, id, userID string, admissionID, patientID *int64, patient json.RawMessage) error {
+	if !validID(id) || !validID(userID) {
+		return ErrNotFound
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := execOn(ctx, tx,
+			`UPDATE appointments SET vm_admission_id = $3, vm_patient_id = $4, updated_at = now() WHERE id = $1 AND user_id = $2`,
+			id, userID, admissionID, patientID)
+		if err != nil {
+			return err
+		}
+		return execOn(ctx, tx, `UPDATE appointment_content SET patient = $2, updated_at = now() WHERE appointment_id = $1`,
+			id, nullJSON(patient))
+	})
+}
+
+// SaveCardOnly replaces the stored card and the model's version with cardJSON
+// without touching the edit history: the header from VetManager was applied to
+// a card nobody has edited yet.
+func (s *DB) SaveCardOnly(ctx context.Context, id string, cardJSON json.RawMessage) error {
+	fields := card.SummaryFields(cardJSON)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := execOn(ctx, tx,
+			`UPDATE appointment_content SET card_generated = $2, card = $2, updated_at = now() WHERE appointment_id = $1`,
+			id, nullJSON(cardJSON))
+		if err != nil {
+			return err
+		}
+		return execOn(ctx, tx,
+			`UPDATE appointments SET updated_at = now(), pet_name = $2, species = $3, owner_name = $4, diagnosis = $5 WHERE id = $1`,
+			id, nullStr(fields["pet_name"]), nullStr(fields["species"]), nullStr(fields["owner_name"]), nullStr(fields["diagnosis"]))
+	})
+}
+
+// AppointmentsByAdmission tells which VetManager visits the user has already
+// recorded: visit id → appointment id. Unfinished uploads do not count.
+func (s *DB) AppointmentsByAdmission(ctx context.Context, userID string, admissionIDs []int64) (map[int64]string, error) {
+	out := map[int64]string{}
+	if len(admissionIDs) == 0 || !validID(userID) {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT DISTINCT ON (vm_admission_id) vm_admission_id, id FROM appointments
+		 WHERE user_id = $1 AND vm_admission_id = ANY($2) AND status <> $3
+		 ORDER BY vm_admission_id, created_at DESC`,
+		userID, admissionIDs, string(StatusUploading))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var adm int64
+		var id string
+		if err := rows.Scan(&adm, &id); err != nil {
+			return nil, err
+		}
+		out[adm] = id
+	}
+	return out, rows.Err()
 }
 
 func nullJSON(v json.RawMessage) any {

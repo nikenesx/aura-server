@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"strconv"
@@ -57,6 +58,11 @@ type Config struct {
 	ASRAudioURLTTL   time.Duration
 
 	SessionTTL time.Duration
+
+	// IntegrationsKey (INTEGRATIONS_KEY, base64 of 32 bytes) encrypts the API
+	// keys clinics give for outside systems such as VetManager. Empty disables
+	// those integrations.
+	IntegrationsKey []byte
 }
 
 func Load() (Config, error) {
@@ -113,6 +119,14 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("DB_MAX_CONNS must be an integer of at least 2")
 		}
 		cfg.DBMaxConns = int32(n)
+	}
+
+	if raw := os.Getenv("INTEGRATIONS_KEY"); raw != "" {
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+		if err != nil || len(key) != 32 {
+			return Config{}, fmt.Errorf("INTEGRATIONS_KEY must be base64 of exactly 32 bytes (openssl rand -base64 32)")
+		}
+		cfg.IntegrationsKey = key
 	}
 
 	if raw := os.Getenv("MAX_UPLOAD_BYTES"); raw != "" {

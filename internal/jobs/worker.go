@@ -71,7 +71,7 @@ type ProgressReporter interface {
 // CardMaker labels the speakers and builds the card from a finished transcript.
 type CardMaker interface {
 	Roles(ctx context.Context, lines []card.Line) (map[string]string, error)
-	Make(ctx context.Context, lines []card.Line, roles map[string]string, onProgress func(float64)) (*card.Card, error)
+	Make(ctx context.Context, lines []card.Line, roles map[string]string, patient *card.Patient, onProgress func(float64)) (*card.Card, error)
 }
 
 type Worker struct {
@@ -391,8 +391,20 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 
+	var patient *card.Patient
+	if len(a.Patient) > 0 {
+		var p card.Patient
+		if err := json.Unmarshal(a.Patient, &p); err != nil {
+			// The card is still worth making: the header just comes from the conversation.
+			slog.Warn("unreadable patient snapshot; making the card without it", "id", a.ID, "error", err)
+		} else {
+			p.At = a.CreatedAt
+			patient = &p
+		}
+	}
+
 	started := time.Now()
-	c, err := w.cards.Make(ctx, lines, roles, w.cardProgress(ctx, a.ID))
+	c, err := w.cards.Make(ctx, lines, roles, patient, w.cardProgress(ctx, a.ID))
 	if err != nil {
 		if ctx.Err() != nil {
 			// Shutting down: the status stays and the card is redone.

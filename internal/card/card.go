@@ -47,6 +47,9 @@ type FieldValue struct {
 	Value   *string
 	Sources []int
 	Items   []Item
+	// Origin says where a plain field's value came from when it was not the
+	// conversation: OriginVetManager. Empty for what the model or the doctor wrote.
+	Origin string
 }
 
 type Item struct {
@@ -75,7 +78,8 @@ func (f FieldValue) MarshalJSON() ([]byte, error) {
 		Title   string  `json:"title"`
 		Value   *string `json:"value"`
 		Sources []int   `json:"sources"`
-	}{f.Key, f.Title, f.Value, sources})
+		Origin  string  `json:"origin,omitempty"`
+	}{f.Key, f.Title, f.Value, sources, f.Origin})
 }
 
 // Model is the part of llm.Client the generator needs. A nil onToken makes a
@@ -124,14 +128,18 @@ func NewGenerator(model Model, template Template) *Generator {
 
 // Make fills the card. Known roles (from Roles) are fixed in the schema so the
 // card cannot disagree with them; speakers missing from roles are left to the
-// model. onProgress, when set, gets an estimate in 0..1 as the reply streams.
-func (g *Generator) Make(ctx context.Context, lines []Line, roles map[string]string, onProgress func(float64)) (*Card, error) {
+// model. A non-nil patient (from the clinic's record) tells the model the pet's
+// and the owner's names and then fixes the card's header. onProgress, when set,
+// gets an estimate in 0..1 as the reply streams.
+func (g *Generator) Make(ctx context.Context, lines []Line, roles map[string]string, patient *Patient, onProgress func(float64)) (*Card, error) {
 	if len(lines) == 0 {
-		return g.fill(nil, lines), nil
+		c := g.fill(nil, lines)
+		ApplyPatient(c, patient)
+		return c, nil
 	}
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt(g.template)},
-		{Role: "user", Content: transcriptPrompt(lines, roles)},
+		{Role: "user", Content: transcriptPrompt(lines, roles, patient)},
 	}
 	schema := responseSchema(g.template, speakers(lines), roles)
 
@@ -150,7 +158,9 @@ func (g *Generator) Make(ctx context.Context, lines []Line, roles map[string]str
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		return nil, fmt.Errorf("decode card: %w", err)
 	}
-	return g.fill(reply, lines), nil
+	c := g.fill(reply, lines)
+	ApplyPatient(c, patient)
+	return c, nil
 }
 
 // expectedCardTokens guesses the card's length for the progress bar: a short
@@ -277,8 +287,9 @@ func systemPrompt(t Template) string {
 
 var roleTitles = map[string]string{RoleDoctor: "врач", RoleOwner: "владелец", RoleOther: "другой участник"}
 
-func transcriptPrompt(lines []Line, roles map[string]string) string {
+func transcriptPrompt(lines []Line, roles map[string]string, patient *Patient) string {
 	var b strings.Builder
+	b.WriteString(patientPrompt(patient))
 	if len(roles) > 0 {
 		b.WriteString("Роли говорящих уже определены:")
 		for _, s := range speakers(lines) {
