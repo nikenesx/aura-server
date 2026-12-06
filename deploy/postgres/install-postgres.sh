@@ -18,7 +18,9 @@ set -euo pipefail
 #
 # Optional input (environment, or /etc/aura/backup.env):
 #   BACKUP_S3_ENDPOINT (default s3.twcstorage.ru), BACKUP_S3_REGION (ru-1),
-#   BACKUP_S3_BUCKET (aura-pg-backups), BACKUP_S3_KEY, BACKUP_S3_SECRET
+#   BACKUP_S3_BUCKET (aura-pg-backups), BACKUP_S3_PATH (/aura), BACKUP_S3_KEY, BACKUP_S3_SECRET
+# BACKUP_S3_PATH lets the backups share a bucket with other data under their own
+# prefix; a separate bucket with its own keys is still the safer setup.
 # Without the keys only repo1 is set up, and the script says so. Run it again
 # once /etc/aura/backup.env exists to add repo2.
 
@@ -118,6 +120,7 @@ else
 			-e "s|@S3_BUCKET@|${BACKUP_S3_BUCKET:-aura-pg-backups}|" \
 			-e "s|@S3_KEY@|${BACKUP_S3_KEY}|" \
 			-e "s|@S3_SECRET@|${BACKUP_S3_SECRET}|" \
+			-e "s|@S3_PATH@|${BACKUP_S3_PATH:-/aura}|" \
 			-e "s|@CIPHER_PASS@|${cipher_pass}|" \
 			"${SCRIPT_DIR}/repo2.conf.in")"
 	else
@@ -228,7 +231,13 @@ systemctl daemon-reload
 
 runuser -u postgres -- pgbackrest --stanza=aura stanza-create
 runuser -u postgres -- pgbackrest --stanza=aura check
-if ! runuser -u postgres -- pgbackrest --stanza=aura info --output=json | jq -e '.[0].backup | length > 0' >/dev/null; then
+# A full backup is needed in every repository that has none yet, e.g. when repo2
+# is added to a cluster that already backs up into repo1.
+want_repos=1
+grep -q '^repo2-type' "${PGBR_CONF}" && want_repos=2
+have_repos="$(runuser -u postgres -- pgbackrest --stanza=aura info --output=json |
+	jq '[.[0].backup[].database["repo-key"]] | unique | length')"
+if ((have_repos < want_repos)); then
 	echo "==> First full backup"
 	/usr/local/sbin/aura-backup.sh full
 fi
