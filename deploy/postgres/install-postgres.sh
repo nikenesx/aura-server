@@ -187,7 +187,8 @@ if [[ ! -f "${ETC_AURA}/migrate.env" ]]; then
 	psql_admin -v "pw=${pw}" -c "SET log_statement = 'none'" >/dev/null 2>&1 || true
 	printf 'ALTER ROLE aura_migrator PASSWORD :'"'"'pw'"'"';\n' | psql_admin -v "pw=${pw}"
 	umask 077
-	printf 'DATABASE_MIGRATE_URL=postgres:///%s?host=/var/run/postgresql&user=aura_migrator&password=%s\n' "${DB_NAME}" "${pw}" >"${ETC_AURA}/migrate.env"
+	# Quoted: the value holds "&", and update.sh sources this file.
+	printf "DATABASE_MIGRATE_URL='postgres:///%s?host=/var/run/postgresql&user=aura_migrator&password=%s'\n" "${DB_NAME}" "${pw}" >"${ETC_AURA}/migrate.env"
 	umask 022
 	chown root:root "${ETC_AURA}/migrate.env"
 	chmod 600 "${ETC_AURA}/migrate.env"

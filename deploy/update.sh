@@ -52,7 +52,8 @@ set -a
 # shellcheck disable=SC1091
 . /etc/aura/migrate.env
 set +a
-if bin/migrate status | grep -q '^pending'; then
+status_out="$(bin/migrate status)" # a failure here stops the deploy instead of passing for "up to date"
+if grep -q '^pending' <<<"${status_out}"; then
 	if [[ "${SKIP_PRE_BACKUP:-0}" != "1" ]]; then
 		echo "    pending migrations: taking an incremental backup first"
 		/usr/local/sbin/aura-backup.sh incr

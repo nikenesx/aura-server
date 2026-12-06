@@ -72,7 +72,8 @@ if [[ ! -f "${APP_DIR}/.env" ]]; then
 fi
 # An .env from before PostgreSQL has no database setting: add it (unix socket, peer authentication).
 if ! grep -q '^DATABASE_URL=' "${APP_DIR}/.env"; then
-	printf '\nDATABASE_URL=postgres:///aura?host=/var/run/postgresql&user=aura_app\n' >>"${APP_DIR}/.env"
+	# Quoted: the value holds "&", which a shell that sources this file would take as an operator.
+	printf "\nDATABASE_URL='postgres:///aura?host=/var/run/postgresql&user=aura_app'\n" >>"${APP_DIR}/.env"
 fi
 chown -R "root:${APP_USER}" "${APP_DIR}"
 chmod 755 "${APP_DIR}"
