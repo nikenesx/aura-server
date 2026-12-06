@@ -76,6 +76,7 @@ func Run() error {
 	asr := transcribe.NewClient(cfg.ASRURL, cfg.ASRTimeout)
 	worker := jobs.NewWorker(db, recordings, asr)
 	worker.SetAudioURLTTL(cfg.ASRAudioURLTTL)
+	worker.SetDownGiveUp(cfg.ASRWaitMax)
 	healthHandler := &health.Handler{
 		DBOK: func(ctx context.Context) bool {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)

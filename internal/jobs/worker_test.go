@@ -11,6 +11,7 @@ import (
 
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/card"
+	"github.com/nikenesx/aura-server/internal/llm"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/store/storetest"
 )
@@ -421,4 +422,98 @@ func TestCardWithoutPatientGetsNil(t *testing.T) {
 	}
 	cancel()
 	w.Wait()
+}
+
+// downRunner is unreachable for the first `down` calls, like a GPU server
+// that is switched off and later comes back.
+type downRunner struct {
+	fakeRunner
+	down int32
+}
+
+func (d *downRunner) Transcribe(ctx context.Context, name, audioURL string) (Result, error) {
+	if d.calls.Load() < d.down {
+		d.calls.Add(1)
+		return Result{}, errors.Join(ErrBusy, ErrUnreachable)
+	}
+	return d.fakeRunner.Transcribe(ctx, name, audioURL)
+}
+
+func TestUnreachableRunnerOutlastsBusyGiveUp(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	runner := &downRunner{down: 50}
+	w := newTestWorker(e, runner)
+	// The busy limit is far shorter than the outage; it must not apply.
+	w.busyGiveUp = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = w.Start(ctx)
+
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+}
+
+func TestUnreachableRunnerFailsAfterDownGiveUp(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	w := newTestWorker(e, &downRunner{down: 1 << 30})
+	w.SetDownGiveUp(20 * time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = w.Start(ctx)
+
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusFailed })
+}
+
+func TestBusyRunnerStillFailsAfterBusyGiveUp(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	w := newTestWorker(e, &fakeRunner{busy: 1 << 30})
+	w.busyGiveUp = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = w.Start(ctx)
+
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusFailed })
+}
+
+// flakyCards is unavailable (LLM server off) for the first `down` calls of
+// Roles and Make, then works.
+type flakyCards struct {
+	fakeCards
+	down  int32
+	calls atomic.Int32
+}
+
+func (f *flakyCards) Roles(ctx context.Context, lines []card.Line) (map[string]string, error) {
+	if f.calls.Add(1) <= f.down {
+		return nil, llm.ErrUnavailable
+	}
+	return f.fakeCards.Roles(ctx, lines)
+}
+
+func (f *flakyCards) Make(ctx context.Context, lines []card.Line, roles map[string]string, p *card.Patient, onProgress func(float64)) (*card.Card, error) {
+	if f.calls.Add(1) <= f.down {
+		return nil, llm.ErrUnavailable
+	}
+	return f.fakeCards.Make(ctx, lines, roles, p, onProgress)
+}
+
+func TestUnavailableLLMKeepsTheCardQueued(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	w := newTestWorker(e, &fakeRunner{})
+	cards := &flakyCards{down: 5}
+	w.EnableCards(cards)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = w.Start(ctx)
+
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if a.CardError != "" || a.Card == nil {
+		t.Fatalf("card must be made once the LLM is back: %+v", a)
+	}
+	if cards.calls.Load() <= 5 {
+		t.Fatalf("expected retries, got %d calls", cards.calls.Load())
+	}
 }

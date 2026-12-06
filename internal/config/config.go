@@ -56,6 +56,9 @@ type Config struct {
 	UploadPartURLTTL time.Duration
 	AudioURLTTL      time.Duration
 	ASRAudioURLTTL   time.Duration
+	// ASRWaitMax (ASR_WAIT_MAX) is how long a recording waits for an
+	// unreachable ASR (the GPU server is off) before it fails. 0 = forever.
+	ASRWaitMax time.Duration
 
 	SessionTTL time.Duration
 
@@ -158,6 +161,7 @@ func Load() (Config, error) {
 		{"UPLOAD_PART_URL_TTL", &cfg.UploadPartURLTTL, time.Hour},
 		{"AUDIO_URL_TTL", &cfg.AudioURLTTL, 15 * time.Minute},
 		{"ASR_AUDIO_URL_TTL", &cfg.ASRAudioURLTTL, 2 * time.Hour},
+		{"ASR_WAIT_MAX", &cfg.ASRWaitMax, 0},
 	}
 	for _, d := range durations {
 		*d.dst = d.def

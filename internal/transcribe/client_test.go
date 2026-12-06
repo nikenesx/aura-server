@@ -78,14 +78,14 @@ func TestTranscribeServiceUnavailableIsErrBusy(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	_, err := NewClient(srv.URL, time.Minute).Transcribe(context.Background(), "a.wav", "https://s3.test/a.wav")
-	if !errors.Is(err, jobs.ErrBusy) {
-		t.Fatalf("want ErrBusy, got %v", err)
+	if !errors.Is(err, jobs.ErrBusy) || !errors.Is(err, jobs.ErrUnreachable) {
+		t.Fatalf("want ErrBusy and ErrUnreachable, got %v", err)
 	}
 }
 
 func TestTranscribeUnreachableIsErrBusy(t *testing.T) {
 	_, err := NewClient("http://127.0.0.1:1", time.Second).Transcribe(context.Background(), "a.wav", "https://s3.test/a.wav?signature=x")
-	if !errors.Is(err, jobs.ErrBusy) {
+	if !errors.Is(err, jobs.ErrBusy) || !errors.Is(err, jobs.ErrUnreachable) {
 		t.Fatalf("want ErrBusy, got %v", err)
 	}
 }

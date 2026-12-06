@@ -1,0 +1,77 @@
+# Models on the rented GPU server: ASR (GigaAM + pyannote) and the LLM (vLLM).
+# Nothing here holds data: recordings come from S3 by presigned link, results
+# go back to the API. The server may vanish at any time; see deploy/gpu/README.md.
+#
+#   cd /opt/aura-server/deploy/gpu && docker compose --env-file /root/.hf.env up -d --wait
+#
+# BIND_ADDR is the WireGuard address (10.8.0.2) in production, so the ports are
+# never open to the internet. 127.0.0.1 is for testing on the server itself.
+name: aura-gpu
+
+services:
+  asr:
+    image: aura-asr:${ASR_TAG:-test}
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      GIGAAM_MODEL: ${GIGAAM_MODEL:-v3_e2e_rnnt}
+      DIAR_MODEL: ${DIAR_MODEL:-pyannote/speaker-diarization-3.1}
+      DIAR_SPEAKERS: ${DIAR_SPEAKERS:-2}
+      DIAR_SEGMENTATION_STEP: ${DIAR_SEGMENTATION_STEP:-0.1}
+      ASR_BATCH_SIZE: ${ASR_BATCH_SIZE:-16}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      HOME: /cache
+      HF_HOME: /cache/huggingface
+      HUGGINGFACE_HUB_CACHE: /cache/huggingface
+      TORCH_HOME: /cache/torch
+      XDG_CACHE_HOME: /cache
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    gpus: all
+    init: true
+    shm_size: "2gb"
+    volumes:
+      - /srv/aura/models:/cache
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8090:8090"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 900s
+    restart: unless-stopped
+
+  # Starts after ASR so ASR has taken its share of VRAM; --gpu-memory-utilization
+  # caps vLLM, which otherwise grabs 90% of the card.
+  llm:
+    image: vllm/vllm-openai:${VLLM_TAG:-v0.29.0}
+    entrypoint: ["vllm", "serve"]
+    command:
+      - ${LLM_HF_MODEL:-t-tech/T-lite-it-2.1-FP8}
+      - --served-model-name=t-lite
+      - --max-model-len=${LLM_MAX_MODEL_LEN:-32768}
+      - --gpu-memory-utilization=${LLM_GPU_MEMORY_UTILIZATION:-0.6}
+      - --kv-cache-dtype=fp8
+      - --enable-prefix-caching
+    environment:
+      HF_HOME: /cache/huggingface
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+    gpus: all
+    init: true
+    shm_size: "4gb"
+    volumes:
+      - /srv/aura/models:/cache
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8000:8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 1800s
+    depends_on:
+      asr:
+        condition: service_healthy
+    restart: unless-stopped

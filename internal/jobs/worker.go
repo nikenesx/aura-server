@@ -20,12 +20,19 @@ import (
 
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/card"
+	"github.com/nikenesx/aura-server/internal/llm"
 	"github.com/nikenesx/aura-server/internal/store"
 )
 
 // ErrBusy means the runner cannot take the job right now: it is busy with
 // another one or unreachable. The job is retried instead of failed.
 var ErrBusy = errors.New("runner is busy")
+
+// ErrUnreachable marks an ErrBusy where the runner is not there at all (down,
+// restarting or loading its model), as opposed to merely occupied. The GPU
+// server is rented by the hour and may be gone for days, so the worker keeps
+// the recording queued instead of failing it after busyGiveUp.
+var ErrUnreachable = errors.New("runner is unreachable")
 
 // CardsDisabled is the card error when no LLM is configured.
 const CardsDisabled = "appointment cards are disabled: LLM_URL is not set"
@@ -92,9 +99,11 @@ type Worker struct {
 	lockRetry time.Duration
 	lockCheck time.Duration
 
-	busyMinDelay  time.Duration
-	busyMaxDelay  time.Duration
-	busyGiveUp    time.Duration
+	busyMinDelay time.Duration
+	busyMaxDelay time.Duration
+	busyGiveUp   time.Duration
+	// downGiveUp bounds the wait for an unreachable runner; 0 waits forever.
+	downGiveUp    time.Duration
 	idlePoll      time.Duration
 	errorPause    time.Duration
 	progressEvery time.Duration
@@ -118,6 +127,12 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		errorPause:    5 * time.Second,
 		progressEvery: time.Second,
 	}
+}
+
+// SetDownGiveUp sets how long a recording waits for an unreachable ASR before
+// it fails. Zero (the default) waits forever.
+func (w *Worker) SetDownGiveUp(d time.Duration) {
+	w.downGiveUp = d
 }
 
 // SetAudioURLTTL sets how long the recording link given to ASR is valid. It
@@ -327,7 +342,7 @@ func (w *Worker) runASR(ctx context.Context, a store.Appointment) (Result, error
 		wg.Wait()
 	}()
 
-	deadline := time.Now().Add(w.busyGiveUp)
+	started := time.Now()
 	delay := w.busyMinDelay
 	for {
 		link, err := w.audio.PresignGet(ctx, a.AudioKey, w.audioURLTTL, a.Filename, audio.ContentType(a.AudioKey))
@@ -335,7 +350,16 @@ func (w *Worker) runASR(ctx context.Context, a store.Appointment) (Result, error
 			return Result{}, err
 		}
 		result, err := w.runner.Transcribe(ctx, a.Filename, link)
-		if !errors.Is(err, ErrBusy) || time.Now().Add(delay).After(deadline) {
+		if !errors.Is(err, ErrBusy) {
+			return result, err
+		}
+		// An occupied runner gets busyGiveUp; an unreachable one (GPU server
+		// off) gets downGiveUp, which is unlimited by default.
+		limit := w.busyGiveUp
+		if errors.Is(err, ErrUnreachable) {
+			limit = w.downGiveUp
+		}
+		if limit > 0 && time.Since(started)+delay > limit {
 			return result, err
 		}
 		slog.Warn("transcribe runner busy, retrying", "id", a.ID, "delay", delay, "error", err)
@@ -382,9 +406,14 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		_ = json.Unmarshal(a.Roles, &roles)
 	}
 	if a.Status == store.StatusRoles {
-		roles = w.labelSpeakers(ctx, a.ID, lines)
+		var err error
+		roles, err = w.labelSpeakers(ctx, a.ID, lines)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if err != nil {
+			// LLM is down: keep the status and try this appointment again later.
+			return err
 		}
 		if err := w.db.SetStatus(ctx, a.ID, store.StatusWritingCard, ProgressWritingCard); err != nil {
 			return err
@@ -410,6 +439,12 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 			// Shutting down: the status stays and the card is redone.
 			return ctx.Err()
 		}
+		if errors.Is(err, llm.ErrUnavailable) {
+			// The GPU server is off. The status stays, so the card is made
+			// once the LLM is back; failing it now would lose the work.
+			slog.Warn("llm unavailable; card stays queued", "id", a.ID, "error", err)
+			return err
+		}
 		slog.Error("card failed", "id", a.ID, "error", err)
 		return w.db.FailCard(ctx, a.ID, err.Error())
 	}
@@ -425,15 +460,19 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 }
 
 // labelSpeakers stores who is the doctor and who the owner. On failure the
-// card goes ahead and decides the roles itself.
-func (w *Worker) labelSpeakers(ctx context.Context, id string, lines []card.Line) map[string]string {
+// card goes ahead and decides the roles itself; an unavailable LLM is returned
+// so the appointment waits instead.
+func (w *Worker) labelSpeakers(ctx context.Context, id string, lines []card.Line) (map[string]string, error) {
 	started := time.Now()
 	roles, err := w.cards.Roles(ctx, lines)
 	if err != nil {
+		if errors.Is(err, llm.ErrUnavailable) {
+			return nil, err
+		}
 		if ctx.Err() == nil {
 			slog.Warn("roles failed; the card will decide them", "id", id, "error", err)
 		}
-		return nil
+		return nil, nil
 	}
 	raw, err := json.Marshal(roles)
 	if err == nil {
@@ -443,7 +482,7 @@ func (w *Worker) labelSpeakers(ctx context.Context, id string, lines []card.Line
 		slog.Warn("save roles", "id", id, "error", err)
 	}
 	slog.Info("roles done", "id", id, "roles", roles, "seconds", time.Since(started).Seconds())
-	return roles
+	return roles, nil
 }
 
 // cardProgress turns the card's 0..1 into the appointment's bar, writing to

@@ -351,6 +351,7 @@ Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest 
 | `UPLOAD_TTL`    | `24h`                           | Idle unfinished uploads are aborted after this |
 | `AUDIO_URL_TTL` | `15m`                           | Lifetime of the player's download link |
 | `ASR_AUDIO_URL_TTL` | `2h`                        | Lifetime of the link given to ASR    |
+| `ASR_WAIT_MAX`      | unset (wait forever)        | How long a recording waits for an unreachable ASR (GPU server off) before it fails |
 | `UPLOAD_PART_URL_TTL` | `1h`                      | Lifetime of a part's upload link     |
 | `HF_TOKEN`      |                                 | Hugging Face token for pyannote      |
 | `GIGAAM_MODEL`  | `v3_e2e_rnnt`                   | GigaAM checkpoint                    |

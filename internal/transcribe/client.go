@@ -81,7 +81,7 @@ func (c *Client) Transcribe(ctx context.Context, filename, audioURL string) (job
 		if ctx.Err() != nil {
 			return jobs.Result{}, ctx.Err()
 		}
-		return jobs.Result{}, fmt.Errorf("%w: call asr: %v", jobs.ErrBusy, err)
+		return jobs.Result{}, fmt.Errorf("%w: %w: call asr: %v", jobs.ErrBusy, jobs.ErrUnreachable, err)
 	}
 	defer resp.Body.Close()
 
@@ -90,7 +90,10 @@ func (c *Client) Transcribe(ctx context.Context, filename, audioURL string) (job
 		return jobs.Result{}, fmt.Errorf("read asr response: %w", err)
 	}
 	// 503: the model is still loading or S3 hiccuped while ASR downloaded the file.
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return jobs.Result{}, fmt.Errorf("%w: %w: %s", jobs.ErrBusy, jobs.ErrUnreachable, asrDetail(answer))
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
 		return jobs.Result{}, fmt.Errorf("%w: %s", jobs.ErrBusy, asrDetail(answer))
 	}
 	if resp.StatusCode != http.StatusOK {
