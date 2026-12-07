@@ -104,3 +104,36 @@ func TestJSONStreamCutOff(t *testing.T) {
 		t.Fatal("a reply cut at max_tokens must fail")
 	}
 }
+
+// vLLM stopped mid-reply: the stream ends without a finish reason, or the
+// connection breaks. Either passes once the server is back, so the card must
+// wait rather than fail.
+func TestJSONStreamDroppedIsUnavailable(t *testing.T) {
+	partial := `data: {"choices":[{"delta":{"content":"{\"a\""},"finish_reason":null}]}` + "\n\n"
+	cases := map[string]http.HandlerFunc{
+		"ended early": func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(partial))
+		},
+		"connection broken": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(partial))
+			w.(http.Flusher).Flush()
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+		},
+	}
+	for name, handler := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+			_, err := NewClient(srv.URL, "m", time.Minute).JSONStream(context.Background(), nil, "card", nil, Sampling{}, func(int) {})
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("err=%v, want ErrUnavailable", err)
+			}
+		})
+	}
+}

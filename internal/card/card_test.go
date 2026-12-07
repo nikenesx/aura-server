@@ -460,3 +460,16 @@ func TestMakeUsesTheClinicsRecordForTheHeader(t *testing.T) {
 		t.Error("no patient, no block")
 	}
 }
+
+// A long transcript once made the model "cite" by counting phrases until the
+// reply ran out of tokens; every sources array is capped in the schema.
+func TestSchemaCapsSources(t *testing.T) {
+	raw, err := json.Marshal(responseSchema(VetAppointment, []string{"speaker_0"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"sources":{"items":{"type":"integer"},"maxItems":12,"type":"array"}`
+	if n := strings.Count(string(raw), `"sources":`); n == 0 || strings.Count(string(raw), want) != n {
+		t.Fatalf("every sources must carry maxItems %d:\n%s", maxSources, raw)
+	}
+}

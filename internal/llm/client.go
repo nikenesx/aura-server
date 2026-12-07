@@ -127,6 +127,12 @@ func (c *Client) JSONStream(ctx context.Context, messages []Message, name string
 		}
 		return nil, err
 	}
+	if finish == "" {
+		// The connection closed before the reply was finished: vLLM was
+		// stopped or restarted mid-answer. Like a refused connection, that
+		// passes once the server is back.
+		return nil, fmt.Errorf("%w: reply ended early", ErrUnavailable)
+	}
 	if finish == "length" {
 		return nil, fmt.Errorf("llm reply cut at %d tokens", s.MaxTokens)
 	}
@@ -136,7 +142,7 @@ func (c *Client) JSONStream(ctx context.Context, messages []Message, name string
 func readReply(body io.Reader) (content, finish string, err error) {
 	payload, err := io.ReadAll(io.LimitReader(body, 4<<20))
 	if err != nil {
-		return "", "", fmt.Errorf("read llm response: %w", err)
+		return "", "", fmt.Errorf("%w: read llm response: %v", ErrUnavailable, err)
 	}
 	var parsed struct {
 		Choices []struct {
@@ -198,7 +204,8 @@ func readStream(body io.Reader, onToken func(int)) (content, finish string, err 
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", "", fmt.Errorf("read llm stream: %w", err)
+		// A broken stream means the server went away mid-reply.
+		return "", "", fmt.Errorf("%w: read llm stream: %v", ErrUnavailable, err)
 	}
 	return b.String(), finish, nil
 }

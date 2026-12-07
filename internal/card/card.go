@@ -97,6 +97,15 @@ const (
 
 var roleNames = []string{RoleDoctor, RoleOwner, RoleOther}
 
+// maxSources caps the phrases one value or item may cite. A few are enough to
+// check a fact; the cap keeps a degenerate reply from eating the token budget.
+const maxSources = 12
+
+// cardMaxTokens leaves room for a long visit's card (an hour-long one with
+// many prescriptions runs to about 3,000 tokens) without overrunning
+// --max-model-len together with the transcript.
+const cardMaxTokens = 8192
+
 // rolesExcerpt is how many opening phrases the roles call reads. Who is the
 // doctor is plain from the greeting and the first questions, and a short
 // prompt answers in seconds even for an hour-long recording.
@@ -117,7 +126,7 @@ func NewGenerator(model Model, template Template) *Generator {
 	return &Generator{
 		model:    model,
 		template: template,
-		sampling: llm.Sampling{Temperature: 0.2, TopP: 0.8, TopK: 20, MaxTokens: 4096},
+		sampling: llm.Sampling{Temperature: 0.2, TopP: 0.8, TopK: 20, MaxTokens: cardMaxTokens},
 		roles:    llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: 200},
 		// vLLM needs minutes to load the model after a restart; wait for it.
 		retryMinDelay: 2 * time.Second,
@@ -359,7 +368,9 @@ func (o orderedProps) MarshalJSON() ([]byte, error) {
 // first, since deciding who the doctor is helps with everything after; the
 // fields follow in template order, so the diagnosis comes after the exam.
 func responseSchema(t Template, speakers []string, known map[string]string) map[string]any {
-	sources := map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}
+	// maxItems stops a known failure: on a long transcript the model would
+	// sometimes "cite" by counting (0, 2, 4, … 142) until max_tokens ran out.
+	sources := map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "maxItems": maxSources}
 	// The value comes before its sources: write first, then cite.
 	var item, value orderedProps
 	item.set("text", map[string]any{"type": "string"})
