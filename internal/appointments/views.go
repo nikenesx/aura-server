@@ -47,6 +47,8 @@ type detailView struct {
 	VMAdmissionID *int64          `json:"vm_admission_id"`
 	VMPatientID   *int64          `json:"vm_patient_id"`
 	Patient       json.RawMessage `json:"patient"`
+	// Review is the state of the card review, null when none was asked for.
+	Review *reviewBadge `json:"review"`
 }
 
 func detail(a store.Appointment) detailView {

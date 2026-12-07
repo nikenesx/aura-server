@@ -13,6 +13,7 @@ const (
 	defaultMaxUploadBytes int64 = 512 << 20
 	defaultASRTimeout           = 30 * time.Minute
 	defaultLLMTimeout           = 5 * time.Minute
+	defaultReviewWait           = 10 * time.Minute
 	defaultSessionTTL           = 30 * 24 * time.Hour
 	defaultUploadTimeout        = 30 * time.Minute
 	defaultPartSize       int64 = 16 << 20
@@ -60,6 +61,18 @@ type Config struct {
 	// unreachable ASR (the GPU server is off) before it fails. 0 = forever.
 	ASRWaitMax time.Duration
 
+	// ReviewEnabled (REVIEW_ENABLED, default true) turns on the card review button
+	// when an LLM is configured. ReviewClinics (REVIEW_CLINICS, comma-separated
+	// clinic ids) limits it to a pilot; empty means every clinic. ReviewWaitMax
+	// (REVIEW_WAIT_MAX) is how long a review waits for an unavailable LLM before
+	// it settles for the built-in checks. ReviewMaxPromptTokens
+	// (REVIEW_MAX_PROMPT_TOKENS) is where the transcript is left out of a review's
+	// prompt; 0 takes the default, which suits a 32k context.
+	ReviewEnabled         bool
+	ReviewClinics         []string
+	ReviewWaitMax         time.Duration
+	ReviewMaxPromptTokens int
+
 	SessionTTL time.Duration
 
 	// IntegrationsKey (INTEGRATIONS_KEY, base64 of 32 bytes) encrypts the API
@@ -85,6 +98,26 @@ func Load() (Config, error) {
 		S3Prefix:       os.Getenv("S3_PREFIX"),
 		S3PathStyle:    true,
 		UploadPartSize: defaultPartSize,
+		ReviewEnabled:  true,
+	}
+	if raw := os.Getenv("REVIEW_ENABLED"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("REVIEW_ENABLED must be true or false")
+		}
+		cfg.ReviewEnabled = v
+	}
+	for _, id := range strings.Split(os.Getenv("REVIEW_CLINICS"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			cfg.ReviewClinics = append(cfg.ReviewClinics, id)
+		}
+	}
+	if raw := os.Getenv("REVIEW_MAX_PROMPT_TOKENS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1000 {
+			return Config{}, fmt.Errorf("REVIEW_MAX_PROMPT_TOKENS must be an integer of at least 1000")
+		}
+		cfg.ReviewMaxPromptTokens = n
 	}
 	if cfg.S3Prefix != "" && !strings.HasSuffix(cfg.S3Prefix, "/") {
 		cfg.S3Prefix += "/"
@@ -162,6 +195,7 @@ func Load() (Config, error) {
 		{"AUDIO_URL_TTL", &cfg.AudioURLTTL, 15 * time.Minute},
 		{"ASR_AUDIO_URL_TTL", &cfg.ASRAudioURLTTL, 2 * time.Hour},
 		{"ASR_WAIT_MAX", &cfg.ASRWaitMax, 0},
+		{"REVIEW_WAIT_MAX", &cfg.ReviewWaitMax, defaultReviewWait},
 	}
 	for _, d := range durations {
 		*d.dst = d.def

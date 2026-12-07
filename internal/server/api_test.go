@@ -60,6 +60,7 @@ type api struct {
 	mem      *audio.Memory
 	env      *storetest.Env
 	clinicID string
+	handler  *appointments.Handler
 }
 
 func newAPI(t *testing.T, maxUpload int64) *api {
@@ -89,6 +90,7 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 
 	worker := jobs.NewWorker(db, rec, fakeRunner{})
 	worker.EnableCards(fakeCards{})
+	worker.EnableReviews(db, fakeReviews{})
 	if err := worker.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +109,7 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 	h.Patients = registry
 	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, vetmanager.NewHandler(registry, db)))
 	t.Cleanup(srv.Close)
-	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID}
+	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID, handler: h}
 }
 
 // addDoctor creates a second doctor in the same clinic.

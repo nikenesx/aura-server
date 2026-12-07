@@ -17,6 +17,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/llm"
+	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/secretbox"
 	"github.com/nikenesx/aura-server/internal/server"
 	"github.com/nikenesx/aura-server/internal/store"
@@ -89,6 +90,10 @@ func Run() error {
 	if cfg.LLMURL != "" {
 		model := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMTimeout)
 		worker.EnableCards(card.NewGenerator(model, card.VetAppointment))
+		if cfg.ReviewEnabled {
+			worker.EnableReviews(db, review.NewGenerator(model, cfg.LLMModel, cfg.ReviewMaxPromptTokens))
+			worker.SetReviewWaitMax(cfg.ReviewWaitMax)
+		}
 		healthHandler.LLMOK = model.Healthy
 	} else {
 		slog.Warn("LLM_URL is empty, appointment cards are disabled")
@@ -116,6 +121,13 @@ func Run() error {
 	appointmentsHandler.PartSize = cfg.UploadPartSize
 	appointmentsHandler.PartURLTTL = cfg.UploadPartURLTTL
 	appointmentsHandler.AudioURLTTL = cfg.AudioURLTTL
+	appointmentsHandler.ReviewModel = cfg.LLMModel
+	if len(cfg.ReviewClinics) > 0 {
+		appointmentsHandler.ReviewClinics = map[string]bool{}
+		for _, id := range cfg.ReviewClinics {
+			appointmentsHandler.ReviewClinics[id] = true
+		}
+	}
 
 	router := server.NewRouter(healthHandler, authService, appointmentsHandler, vmHandler)
 	srv := server.New(cfg, router)

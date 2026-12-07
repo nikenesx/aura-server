@@ -112,6 +112,11 @@ func yearsWord(n int) string {
 	return "лет"
 }
 
+// PatientHeader is the patient's header as the model is told it. Other
+// prompts that look at an appointment (the card review) use it too, so that
+// whatever else the clinic's record holds never reaches the model.
+func PatientHeader(p *Patient) string { return patientPrompt(p) }
+
 // patientPrompt tells the model what the clinic's record says, so it can
 // recognise the pet's name and the owner's in the transcript. It carries only
 // the header: the medical history stays out of the model's reach.

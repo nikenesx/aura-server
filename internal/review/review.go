@@ -1,0 +1,112 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+
+	"github.com/nikenesx/aura-server/internal/card"
+	"github.com/nikenesx/aura-server/internal/llm"
+)
+
+// ErrTooLong means even the card alone does not fit the model's context.
+var ErrTooLong = errors.New("the card is too long to review")
+
+// Model is the part of llm.Client the generator needs.
+type Model = card.Model
+
+// Input is what a review looks at.
+type Input struct {
+	// Lines is the transcript, Roles says who in it is who.
+	Lines []card.Line
+	Roles map[string]string
+	// Card is the card as the doctor has it now, edits included.
+	Card *card.Card
+	// Patient is the clinic record's header: the model gets nothing else of it.
+	Patient *card.Patient
+}
+
+// reviewMaxTokens leaves room for a review of the most findings the schema allows.
+const reviewMaxTokens = 3072
+
+// expectedReviewTokens is a typical reply's length, for the progress bar.
+const expectedReviewTokens = 700
+
+// DefaultMaxPromptTokens is where the transcript is left out of the prompt
+// (about 70% of the 32k context vLLM runs with by default).
+const DefaultMaxPromptTokens = 20000
+
+type Generator struct {
+	model           Model
+	modelName       string
+	sampling        llm.Sampling
+	maxPromptTokens int
+}
+
+// NewGenerator makes a generator. modelName is only recorded with each review.
+// Prompts over maxPromptTokens go without the transcript; 0 takes the default.
+func NewGenerator(model Model, modelName string, maxPromptTokens int) *Generator {
+	if maxPromptTokens <= 0 {
+		maxPromptTokens = DefaultMaxPromptTokens
+	}
+	return &Generator{
+		model:     model,
+		modelName: modelName,
+		// A little freedom for suggesting what else to ask; the guards hold the rest.
+		sampling:        llm.Sampling{Temperature: 0.3, TopP: 0.8, TopK: 20, MaxTokens: reviewMaxTokens},
+		maxPromptTokens: maxPromptTokens,
+	}
+}
+
+func (g *Generator) ModelName() string { return g.modelName }
+
+// Make asks the model for findings and returns them after the guards, behind
+// the rules' own. An llm.ErrUnavailable is passed on as it is: the caller
+// decides how long to wait for the model. onProgress, when set, gets 0..1.
+func (g *Generator) Make(ctx context.Context, in Input, rules []Item, onProgress func(float64)) (Output, error) {
+	mode := ModeFull
+	msgs := messages(in, len(in.Lines) > 0)
+	if len(in.Lines) == 0 {
+		mode = ModeCardOnly
+	} else if estimateTokens(msgs) > g.maxPromptTokens {
+		mode = ModeCardOnly
+		msgs = messages(in, false)
+	}
+	if estimateTokens(msgs) > g.maxPromptTokens {
+		return Output{}, ErrTooLong
+	}
+
+	var onToken func(int)
+	if onProgress != nil {
+		onToken = func(n int) { onProgress(min(float64(n)/expectedReviewTokens, 0.95)) }
+	}
+	raw, err := g.model.JSONStream(ctx, msgs, "card_review", responseSchema, g.sampling, onToken)
+	if err != nil {
+		return Output{}, err
+	}
+	var r reply
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return Output{}, fmt.Errorf("decode review: %w", err)
+	}
+
+	lines := in.Lines
+	out := Output{Mode: mode}
+	if mode == ModeCardOnly {
+		lines = nil
+		out.Note = "Расшифровка не вошла в запрос к ИИ: проверена только карта."
+	}
+	items, dropped := newGuard(lines, in.Card, rules).assemble(r)
+	out.Items, out.Dropped = items, dropped
+	slog.Info("review made", "mode", mode, "items", len(items), "rules", len(rules), "dropped", dropped)
+	return out, nil
+}
+
+// RulesOnly is the review when the model cannot be used: the rules' findings
+// and a note saying so.
+func RulesOnly(rules []Item, note string) Output {
+	items := make([]Item, len(rules))
+	copy(items, rules)
+	return Output{Items: number(items), Mode: ModeRulesOnly, Note: note}
+}

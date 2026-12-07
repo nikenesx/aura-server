@@ -23,6 +23,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/httpx"
 	"github.com/nikenesx/aura-server/internal/jobs"
+	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/vetmanager"
 )
@@ -44,6 +45,8 @@ type Store interface {
 	Audit(ctx context.Context, e store.Event) error
 	SetPatient(ctx context.Context, id, userID string, admissionID, patientID *int64, patient json.RawMessage) error
 	SaveCardOnly(ctx context.Context, id string, card json.RawMessage) error
+	CreateReview(ctx context.Context, n store.NewReview) (store.Review, bool, error)
+	LatestReview(ctx context.Context, appointmentID string) (store.Review, error)
 }
 
 // Patients links a recording to the clinic's VetManager record. Nil when the
@@ -56,6 +59,8 @@ type Worker interface {
 	Notify()
 	NotifyCards()
 	CardsEnabled() bool
+	NotifyReviews()
+	ReviewsEnabled() bool
 }
 
 // S3 allows at most 10000 parts in one multipart upload.
@@ -75,6 +80,11 @@ type Handler struct {
 	worker Worker
 	// Patients is optional: without it vm_* ids in a request are refused.
 	Patients Patients
+	// ReviewClinics, when not empty, limits card reviews to those clinics (ids):
+	// a pilot before everybody gets the button. ReviewModel is recorded with
+	// each review.
+	ReviewClinics map[string]bool
+	ReviewModel   string
 	// MaxUpload caps one recording. UploadTimeout is how long a legacy
 	// multipart upload may take, far past the server's default read deadline.
 	MaxUpload     int64
@@ -105,6 +115,8 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Put("/v1/appointments/{id}/card", h.SaveCard)
 	r.Put("/v1/appointments/{id}/patient", h.SetPatient)
 	r.Post("/v1/appointments/{id}/card/regenerate", h.Regenerate)
+	r.Post("/v1/appointments/{id}/review", h.RequestReview)
+	r.Get("/v1/appointments/{id}/review", h.GetReview)
 	r.Get("/v1/appointments/{id}/audio", h.Audio)
 	r.Post("/v1/appointments/{id}/upload/parts", h.UploadParts)
 	r.Get("/v1/appointments/{id}/upload", h.UploadState)
@@ -448,7 +460,14 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, detail(a))
+	d := detail(a)
+	// A failure to look up the review only costs the marker.
+	if rv, err := h.db.LatestReview(r.Context(), a.ID); err == nil {
+		d.Review = makeReviewBadge(rv, review.CardHash(a.Card))
+	} else if !errors.Is(err, store.ErrNotFound) {
+		slog.Error("get review for appointment", "id", a.ID, "error", err)
+	}
+	httpx.WriteJSON(w, http.StatusOK, d)
 }
 
 // SaveCard stores the doctor's edits. The model's version stays in the database.

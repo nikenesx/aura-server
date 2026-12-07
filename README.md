@@ -157,6 +157,10 @@ Pipeline: ffmpeg decodes to 16 kHz PCM in memory → pyannote finds who speaks w
 
 On an RTX 4080 a 60-minute two-speaker recording takes about 45 s (about 25 s with `DIAR_SEGMENTATION_STEP=0.2`); diarization is most of it.
 
+### Card review
+
+A button after the card is done: the model looks over the transcript and the card for what the doctor may have missed (questions not asked, weight or frequency not recorded), prescriptions worth a second look, and diagnoses to rule out. Built-in rules run even with the LLM off; everything the model says goes through guards that drop hints with no source phrase or with a figure nobody said. It needs `LLM_URL`; settings are `REVIEW_*` below. API for the desktop app: [docs/card-review-api.md](docs/card-review-api.md).
+
 ### Benchmark and quality
 
 ```bash
@@ -352,6 +356,10 @@ Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest 
 | `AUDIO_URL_TTL` | `15m`                           | Lifetime of the player's download link |
 | `ASR_AUDIO_URL_TTL` | `2h`                        | Lifetime of the link given to ASR    |
 | `ASR_WAIT_MAX`      | unset (wait forever)        | How long a recording waits for an unreachable ASR (GPU server off) before it fails |
+| `REVIEW_ENABLED`    | `true`                      | The card review button (also needs `LLM_URL`) |
+| `REVIEW_CLINICS`    | empty (every clinic)        | Comma-separated clinic ids: limit reviews to a pilot |
+| `REVIEW_WAIT_MAX`   | `10m`                       | How long a review waits for an unreachable LLM before it shows the built-in checks only |
+| `REVIEW_MAX_PROMPT_TOKENS` | `20000`              | Longer prompts leave the transcript out; about `5000` for `LLM_MAX_MODEL_LEN=8192` |
 | `UPLOAD_PART_URL_TTL` | `1h`                      | Lifetime of a part's upload link     |
 | `HF_TOKEN`      |                                 | Hugging Face token for pyannote      |
 | `GIGAAM_MODEL`  | `v3_e2e_rnnt`                   | GigaAM checkpoint                    |

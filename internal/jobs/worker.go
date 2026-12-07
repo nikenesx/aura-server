@@ -21,6 +21,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/llm"
+	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/store"
 )
 
@@ -81,17 +82,40 @@ type CardMaker interface {
 	Make(ctx context.Context, lines []card.Line, roles map[string]string, patient *card.Patient, onProgress func(float64)) (*card.Card, error)
 }
 
+// Reviews is the storage the review stage works with.
+type Reviews interface {
+	NextReview(ctx context.Context) (store.Review, error)
+	Appointment(ctx context.Context, id, userID string) (store.Appointment, error)
+	ReviewProgress(ctx context.Context, id string, progress int) error
+	RequeueReview(ctx context.Context, id string) error
+	ResetInterruptedReviews(ctx context.Context) (int64, error)
+	FinishReview(ctx context.Context, id, cardHash, mode string, result json.RawMessage, message string) error
+	FailReview(ctx context.Context, id, message string) error
+}
+
+// ReviewMaker looks over a finished card for what the doctor may have missed.
+type ReviewMaker interface {
+	Make(ctx context.Context, in review.Input, rules []review.Item, onProgress func(float64)) (review.Output, error)
+}
+
 type Worker struct {
 	db     Appointments
 	audio  Recordings
 	runner Runner
 	cards  CardMaker
 
+	reviews  Reviews
+	reviewer ReviewMaker
+	// reviewWaitMax is how long a review waits for an unavailable LLM before it
+	// settles for the built-in checks: the doctor is waiting for it.
+	reviewWaitMax time.Duration
+
 	// audioURLTTL is how long the link given to ASR stays valid.
 	audioURLTTL time.Duration
 
 	wakeTranscribe chan struct{}
 	wakeCards      chan struct{}
+	wakeReviews    chan struct{}
 	wg             sync.WaitGroup
 
 	// lockRetry is how often a worker without the lock tries again; lockCheck
@@ -117,6 +141,8 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		audioURLTTL:    2 * time.Hour,
 		wakeTranscribe: make(chan struct{}, 1),
 		wakeCards:      make(chan struct{}, 1),
+		wakeReviews:    make(chan struct{}, 1),
+		reviewWaitMax:  10 * time.Minute,
 		lockRetry:      10 * time.Second,
 		lockCheck:      10 * time.Second,
 		busyMinDelay:   2 * time.Second,
@@ -149,6 +175,23 @@ func (w *Worker) EnableCards(maker CardMaker) {
 
 func (w *Worker) CardsEnabled() bool {
 	return w.cards != nil
+}
+
+// EnableReviews makes reviews of finished cards on request. Call it before
+// Start. Reviews run in a stage of their own, beside the cards: the doctor who
+// pressed the button is waiting, and must not queue behind other doctors' cards.
+func (w *Worker) EnableReviews(db Reviews, maker ReviewMaker) {
+	w.reviews, w.reviewer = db, maker
+}
+
+func (w *Worker) ReviewsEnabled() bool {
+	return w.reviewer != nil
+}
+
+// SetReviewWaitMax sets how long a review waits for an unavailable LLM before
+// it falls back to the built-in checks.
+func (w *Worker) SetReviewWaitMax(d time.Duration) {
+	w.reviewWaitMax = d
 }
 
 // Start takes the worker lock (waiting for it if another process has it),
@@ -205,6 +248,17 @@ func (w *Worker) serve(ctx context.Context, lock *store.WorkerLock) {
 		slog.Info("resuming interrupted transcriptions", "count", n)
 	}
 
+	if w.reviewer != nil {
+		n, err := w.reviews.ResetInterruptedReviews(ctx)
+		if err != nil {
+			slog.Error("resume interrupted reviews", "error", err)
+			return
+		}
+		if n > 0 {
+			slog.Info("resuming interrupted reviews", "count", n)
+		}
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var stages sync.WaitGroup
@@ -218,6 +272,14 @@ func (w *Worker) serve(ctx context.Context, lock *store.WorkerLock) {
 		go func() {
 			defer stages.Done()
 			w.run(runCtx, w.wakeCards, w.makeCard, store.StatusRoles, store.StatusWritingCard)
+		}()
+	}
+
+	if w.reviewer != nil {
+		stages.Add(1)
+		go func() {
+			defer stages.Done()
+			w.runReviews(runCtx)
 		}()
 	}
 
@@ -244,6 +306,9 @@ func (w *Worker) Notify() { wake(w.wakeTranscribe) }
 
 // NotifyCards says a card is waiting to be made. It never blocks.
 func (w *Worker) NotifyCards() { wake(w.wakeCards) }
+
+// NotifyReviews says a review is waiting. It never blocks.
+func (w *Worker) NotifyReviews() { wake(w.wakeReviews) }
 
 func wake(ch chan struct{}) {
 	select {
@@ -420,17 +485,7 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 
-	var patient *card.Patient
-	if len(a.Patient) > 0 {
-		var p card.Patient
-		if err := json.Unmarshal(a.Patient, &p); err != nil {
-			// The card is still worth making: the header just comes from the conversation.
-			slog.Warn("unreadable patient snapshot; making the card without it", "id", a.ID, "error", err)
-		} else {
-			p.At = a.CreatedAt
-			patient = &p
-		}
-	}
+	patient := patientSnapshot(a)
 
 	started := time.Now()
 	c, err := w.cards.Make(ctx, lines, roles, patient, w.cardProgress(ctx, a.ID))
@@ -457,6 +512,22 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
 	return nil
+}
+
+// patientSnapshot reads the patient header saved with the appointment. A
+// snapshot that cannot be read is skipped: the card or the review is still worth
+// making, the header just comes from the conversation.
+func patientSnapshot(a store.Appointment) *card.Patient {
+	if len(a.Patient) == 0 {
+		return nil
+	}
+	var p card.Patient
+	if err := json.Unmarshal(a.Patient, &p); err != nil {
+		slog.Warn("unreadable patient snapshot; going without it", "id", a.ID, "error", err)
+		return nil
+	}
+	p.At = a.CreatedAt
+	return &p
 }
 
 // labelSpeakers stores who is the doctor and who the owner. On failure the
@@ -501,4 +572,123 @@ func (w *Worker) cardProgress(ctx context.Context, id string) func(float64) {
 func scale(f float64, lo, hi int) int {
 	f = min(max(f, 0), 1)
 	return lo + int(f*float64(hi-lo))
+}
+
+// runReviews makes the reviews doctors ask for, oldest first, one at a time.
+func (w *Worker) runReviews(ctx context.Context) {
+	for ctx.Err() == nil {
+		r, err := w.reviews.NextReview(ctx)
+		if err == nil {
+			err = w.makeReview(ctx, r)
+		}
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, store.ErrNotFound):
+			select {
+			case <-ctx.Done():
+			case <-w.wakeReviews:
+			case <-time.After(w.idlePoll):
+			}
+		default:
+			// An unavailable LLM was logged where it happened; the review is
+			// queued again, so wait a little rather than ask at once.
+			if ctx.Err() == nil && !errors.Is(err, llm.ErrUnavailable) {
+				slog.Error("worker", "stage", "reviews", "error", err)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(w.errorPause):
+			}
+		}
+	}
+}
+
+func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
+	a, err := w.reviews.Appointment(ctx, r.AppointmentID, "")
+	if errors.Is(err, store.ErrNotFound) {
+		return w.reviews.FailReview(ctx, r.ID, "приём не найден")
+	}
+	if err != nil {
+		w.requeueReview(ctx, r.ID)
+		return err
+	}
+	if len(a.Card) == 0 {
+		return w.reviews.FailReview(ctx, r.ID, "карта приёма ещё не готова")
+	}
+	c, err := card.Decode(a.Card)
+	if err != nil {
+		slog.Error("review: stored card is unreadable", "id", a.ID, "error", err)
+		return w.reviews.FailReview(ctx, r.ID, "карта приёма не читается")
+	}
+
+	in := review.Input{Card: c, Patient: patientSnapshot(a)}
+	var transcript Result
+	if err := json.Unmarshal(a.Transcript, &transcript); err == nil {
+		in.Lines = make([]card.Line, len(transcript.Phrases))
+		for i, p := range transcript.Phrases {
+			in.Lines[i] = card.Line{Speaker: p.Speaker, Text: p.Text}
+		}
+	}
+	if len(a.Roles) > 0 {
+		_ = json.Unmarshal(a.Roles, &in.Roles)
+	}
+	// What the review looks at, not what was asked for: the doctor may have
+	// edited the card since the button was pressed.
+	hash := review.CardHash(a.Card)
+	rules := review.Rules(c)
+
+	started := time.Now()
+	out, err := w.reviewer.Make(ctx, in, rules, w.reviewProgress(ctx, r.ID))
+	switch {
+	case ctx.Err() != nil:
+		// Shutting down: the review stays running and Start queues it again.
+		return ctx.Err()
+	case err == nil:
+	case errors.Is(err, llm.ErrUnavailable) && time.Since(r.CreatedAt) < w.reviewWaitMax:
+		// The GPU server may be coming back; try again until the doctor's
+		// patience runs out.
+		slog.Warn("llm unavailable; review stays queued", "id", r.ID, "error", err)
+		w.requeueReview(ctx, r.ID)
+		return err
+	case errors.Is(err, llm.ErrUnavailable):
+		slog.Warn("llm unavailable; review made from the rules alone", "id", r.ID, "error", err)
+		out = review.RulesOnly(rules, "Сервер ИИ недоступен: показаны только автоматические проверки.")
+	default:
+		slog.Error("review failed; made from the rules alone", "id", r.ID, "error", err)
+		out = review.RulesOnly(rules, "Не удалось получить подсказки ИИ: показаны только автоматические проверки.")
+	}
+	if out.Mode == review.ModeRulesOnly && len(out.Items) == 0 {
+		return w.reviews.FailReview(ctx, r.ID, "Сервер ИИ недоступен, попробуйте позже.")
+	}
+
+	raw, err := out.Marshal()
+	if err != nil {
+		return err
+	}
+	if err := w.reviews.FinishReview(ctx, r.ID, hash, out.Mode, raw, out.Note); err != nil {
+		return err
+	}
+	slog.Info("review done", "id", r.ID, "appointment", a.ID, "mode", out.Mode, "items", len(out.Items),
+		"dropped", out.Dropped, "seconds", time.Since(started).Seconds())
+	return nil
+}
+
+// requeueReview puts a review back in the queue after a failure that is not its
+// fault. Without it the review would stay "running" until the next restart.
+func (w *Worker) requeueReview(ctx context.Context, id string) {
+	if err := w.reviews.RequeueReview(context.WithoutCancel(ctx), id); err != nil {
+		slog.Error("requeue review", "id", id, "error", err)
+	}
+}
+
+// reviewProgress writes the review's progress when it moves a whole percent.
+func (w *Worker) reviewProgress(ctx context.Context, id string) func(float64) {
+	last := 0
+	return func(f float64) {
+		if p := int(min(max(f, 0), 1) * 95); p > last {
+			last = p
+			_ = w.reviews.ReviewProgress(ctx, id, p)
+		}
+	}
 }
