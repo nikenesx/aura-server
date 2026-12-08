@@ -1,0 +1,72 @@
+package store_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nikenesx/aura-server/internal/store"
+	"github.com/nikenesx/aura-server/internal/store/storetest"
+)
+
+func TestClinicSettingsTemplate(t *testing.T) {
+	e := storetest.New(t)
+	u := e.AddUser(t, "anna")
+	cs, err := e.DB.ClinicSettings(ctx, u.ClinicID)
+	if err != nil || cs.CardTemplate != "" || cs.UpdatedAt != nil {
+		t.Fatalf("nothing set: %+v, %v", cs, err)
+	}
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, "Жалобы:"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, "Жалобы:\nАнамнез:"); err != nil {
+		t.Fatal(err)
+	}
+	cs, _ = e.DB.ClinicSettings(ctx, u.ClinicID)
+	if cs.CardTemplate != "Жалобы:\nАнамнез:" || cs.UpdatedAt == nil {
+		t.Fatalf("after update: %+v", cs)
+	}
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, strings.Repeat("я", store.MaxCardTemplate+1)); !errors.Is(err, store.ErrTooLong) {
+		t.Fatalf("too long: %v", err)
+	}
+}
+
+func TestSetUserName(t *testing.T) {
+	e := storetest.New(t)
+	u := e.AddUser(t, "anna")
+	if err := e.DB.SetUserName(ctx, u.ID, " Петрова ", "Анна"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.DB.UserByUsername(ctx, "anna")
+	if err != nil || got.LastName != "Петрова" || got.FirstName != "Анна" || got.DisplayName != "Петрова Анна" {
+		t.Fatalf("renamed: %+v, %v", got, err)
+	}
+	if err := e.DB.SetUserName(ctx, store.NewID(), "А", "Б"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown user: %v", err)
+	}
+}
+
+func TestSplitName(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"Иванова Мария Петровна": {"Иванова", "Мария Петровна"}, "Иванова": {"Иванова", ""}, "  ": {"", ""}, "Dr. Admin": {"Dr.", "Admin"},
+	} {
+		if l, f := store.SplitName(in); l != want[0] || f != want[1] {
+			t.Errorf("SplitName(%q) = %q, %q", in, l, f)
+		}
+	}
+}
+
+func TestTemplateTextKeptPerAppointment(t *testing.T) {
+	e := storetest.New(t)
+	u := e.AddUser(t, "anna")
+	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
+	if _, _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("none yet: %v", err)
+	}
+	_ = e.DB.SaveTemplateText(ctx, id, "h1", "one")
+	_ = e.DB.SaveTemplateText(ctx, id, "h2", "two")
+	if h, text, err := e.DB.TemplateText(ctx, id); err != nil || h != "h2" || text != "two" {
+		t.Fatalf("kept: %q %q %v", h, text, err)
+	}
+}

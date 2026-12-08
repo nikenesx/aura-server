@@ -1,0 +1,188 @@
+package card
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestLayout(t *testing.T) {
+	m := &fakeModel{reply: `{"text": "  Жалобы: зуд\nАнамнез: —  "}`}
+	g := NewGenerator(m, VetAppointment)
+	got, err := g.Layout(context.Background(), "Жалобы:\nАнамнез:", "Жалобы: зуд")
+	if err != nil || got != "Жалобы: зуд\nАнамнез: —" {
+		t.Fatalf("layout: %q, %v", got, err)
+	}
+	// The model sees both the template and the card, and the rule not to invent.
+	if len(m.messages) != 2 || !strings.Contains(m.messages[0].Content, "ТОЛЬКО из КАРТЫ") ||
+		!strings.Contains(m.messages[1].Content, "ШАБЛОН:\nЖалобы:\nАнамнез:") || !strings.Contains(m.messages[1].Content, "КАРТА:\nЖалобы: зуд") {
+		t.Fatalf("prompt: %+v", m.messages)
+	}
+}
+
+func TestLayoutRefusesNothingToLayOut(t *testing.T) {
+	g := NewGenerator(&fakeModel{reply: `{"text": " "}`}, VetAppointment)
+	if _, err := g.Layout(context.Background(), "", "card"); !errors.Is(err, ErrEmptyLayout) {
+		t.Fatalf("no template: %v", err)
+	}
+	if _, err := g.Layout(context.Background(), "tpl", "  "); !errors.Is(err, ErrEmptyLayout) {
+		t.Fatalf("no card: %v", err)
+	}
+	if _, err := g.Layout(context.Background(), "tpl", "card"); !errors.Is(err, ErrEmptyLayout) {
+		t.Fatalf("empty answer: %v", err)
+	}
+}
+
+func TestLayoutHash(t *testing.T) {
+	base := LayoutHash("tpl", "card")
+	if base != LayoutHash("tpl", "card") || base == LayoutHash("tpl2", "card") || base == LayoutHash("tpl", "card2") {
+		t.Fatal("the hash must follow both the template and the card")
+	}
+}
+
+const clinicTemplate = `На что жалуется хозяин животного сейчас:
+{{{textarea}}}
+Сколько времени назад заметил:
+{{{textarea}}}
+Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!
+{{{textarea}}}
+АНАМНЕЗ БОЛЕЗНИ
+
+ФИЗИКАЛЬНЫЙ ОСМОТР:
+
+Ринит: {{{textfield}}}
+
+Конъюнктивит: {{{TextField}}}
+
+Аускультация ДС: верхний отдел патология\норма {{{ textfield }}}
+
+нижний отдел патология/норма {{{textfield}}}
+Осмотр:
+{{{textarea}}}
+`
+
+func TestParseSlots(t *testing.T) {
+	slots := parseSlots(clinicTemplate)
+	if len(slots) != 8 {
+		t.Fatalf("want 8 slots, got %d: %+v", len(slots), slots)
+	}
+	wantLabel := map[int]string{
+		0: "На что жалуется хозяин животного сейчас:",
+		2: "Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!",
+		3: "АНАМНЕЗ БОЛЕЗНИ\n\nФИЗИКАЛЬНЫЙ ОСМОТР:\n\nРинит:",
+		4: "Конъюнктивит:",
+		5: `Аускультация ДС: верхний отдел патология\норма`,
+		6: "нижний отдел патология/норма",
+	}
+	for i, want := range wantLabel {
+		if slots[i].label != want {
+			t.Errorf("slot %d label %q, want %q", i, slots[i].label, want)
+		}
+	}
+	if slots[0].line || !slots[3].line || !slots[4].line || !slots[5].line || slots[7].line {
+		t.Fatalf("textfield is a line, textarea is a paragraph: %+v", slots)
+	}
+}
+
+func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
+	slots := parseSlots(clinicTemplate)
+	answers := []string{"Зуд\nи покраснение", " ", "—", "нет", "есть", "норма", "норма\nнорма", ""}
+	got := fillTemplate(clinicTemplate, slots, answers)
+	// The template's own words, notes and order are untouched; only the placeholders change.
+	for _, keep := range []string{
+		"На что жалуется хозяин животного сейчас:\nЗуд\nи покраснение\nСколько времени назад заметил:\n—\n",
+		"Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!\n—\n",
+		"Ринит: нет\n", "Конъюнктивит: есть\n", "верхний отдел патология\\норма норма\n", "нижний отдел патология/норма норма; норма\nОсмотр:\n—",
+	} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("missing %q in:\n%s", keep, got)
+		}
+	}
+	if strings.Contains(got, "{{{") {
+		t.Fatalf("a placeholder is left:\n%s", got)
+	}
+	if !strings.HasSuffix(got, "Осмотр:\n—") {
+		t.Fatalf("tail: %q", got[len(got)-30:])
+	}
+}
+
+func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
+	m := &fakeModel{reply: slotsReply("Зуд", "2 недели", "—", "нет", "—", "—", "—", "Чистые уши")}
+	g := NewGenerator(m, VetAppointment)
+	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "На что жалуется хозяин животного сейчас:\nЗуд\n") || !strings.Contains(got, "Ринит: нет") {
+		t.Fatalf("filled:\n%s", got)
+	}
+	// The model sees the fields as a numbered list and the card, and answers by count.
+	user := m.messages[1].Content
+	if !strings.Contains(user, "Поле 1 (абзац): «На что жалуется") || !strings.Contains(user, "Поле 4 (строка): «АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:»") || !strings.Contains(user, "КАРТА:\nЖалобы: зуд 2 недели") {
+		t.Fatalf("prompt:\n%s", user)
+	}
+	props := m.schema.(map[string]any)["properties"].(map[string]any)["slots"].(map[string]any)
+	if props["minItems"] != 8 || props["maxItems"] != 8 {
+		t.Fatalf("schema: %v", props)
+	}
+	// A short answer list is padded with dashes instead of failing the copy.
+	m2 := &fakeModel{reply: slotsReply("Зуд")}
+	got, err = NewGenerator(m2, VetAppointment).Layout(context.Background(), clinicTemplate, "card")
+	if err != nil || !strings.Contains(got, "Сколько времени назад заметил:\n—") {
+		t.Fatalf("short answer: %v\n%s", err, got)
+	}
+}
+
+// slotsReply is what the model answers: one {n, answer} per field, in order.
+func slotsReply(answers ...string) string {
+	var items []string
+	for i, a := range answers {
+		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a})
+		items = append(items, string(b))
+	}
+	return `{"slots": [` + strings.Join(items, ",") + `]}`
+}
+
+func TestLayoutDropsAnEchoedQuestion(t *testing.T) {
+	// A model that repeats the question instead of answering must not put it into the card.
+	echo := []string{
+		"1. [абзац] На что жалуется хозяин животного сейчас:",
+		"Поле 2 (абзац): «Сколько времени назад заметил:»",
+		"Сколько времени назад заметил:",
+		"4. [строка] АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:",
+		"[строка]", "", "норма", "Чистые уши",
+	}
+	g := NewGenerator(&fakeModel{reply: slotsReply(echo...)}, VetAppointment)
+	got, err := g.Layout(context.Background(), clinicTemplate, "card")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "[абзац]") || strings.Contains(got, "[строка]") || strings.Contains(got, "Поле ") {
+		t.Fatalf("an echoed question reached the card:\n%s", got)
+	}
+	for _, want := range []string{
+		"На что жалуется хозяин животного сейчас:\n—\nСколько времени назад заметил:\n—\n",
+		"Ринит: —", "Аускультация ДС: верхний отдел патология\\норма —", "нижний отдел патология/норма норма\nОсмотр:\nЧистые уши",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestCleanAnswerKeepsRealAnswers(t *testing.T) {
+	for _, c := range []struct{ answer, label, want string }{
+		{"Чешется ухо", "Жалобы:", "Чешется ухо"},
+		{"3. [абзац] Чешется ухо", "Жалобы:", "Чешется ухо"},
+		{"Жалобы:", "Жалобы:", ""},
+		{"да", "Рвота: да/нет", "да"},
+		{"норма", "ЧСС:", "норма"},
+		{"5 лет, кастрирован", "Возраст:", "5 лет, кастрирован"},
+	} {
+		if got := cleanAnswer(c.answer, []string{c.label, "Другое:"}); got != c.want {
+			t.Errorf("cleanAnswer(%q, %q) = %q, want %q", c.answer, c.label, got, c.want)
+		}
+	}
+}

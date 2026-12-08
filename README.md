@@ -220,6 +220,21 @@ aura-admin vetmanager disconnect --user ivanova
 
 `go run ./cmd/vmcheck` (with `VM_DOMAIN`, `VM_API_KEY`) probes a clinic's VetManager and prints the shape of its answers, never the values. **Run it on a clinic that has medical cards before relying on the VetManager part of the history:** the field names of `MedicalCards` (`date_create`, `diagnos_text`, `diagnos`, `description`, `recomendation`, `weight`) were taken from VetManager's documentation, not yet checked against real records, and the reader (`Client.MedicalCards`) skips what it cannot make sense of.
 
+## Settings and the clinic's card template
+
+A clinic keeps its own card template (as in VetManager). When it is set, "copy the card" in the desktop app gives the card in the template's structure: the same sections in the same order. The template is one for the whole clinic and lives on the server (`clinic_settings`), so it is there after a new login or on another computer.
+
+**Laying out.** The model only moves what the finished card already says into the template's sections (`template_v1` in `internal/card/layout.go`): it takes facts from the card alone, leaves a section with no data as "—", and puts what has no place in the template under "Прочее". It is asked when the doctor copies, not when the card is made, and the answer is kept per appointment (`template_texts`) until the template or the card changes. A card the doctor wrote by hand is copied as written. If the model does not answer, the card's own text is copied (`status: "failed"`): copying never fails because of a template.
+
+**API** (all need a login):
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/settings` | `last_name`, `first_name`, `card_template`, `card_template_updated_at`, `card_template_updated_by` |
+| `PUT /v1/settings/profile` `{last_name, first_name}` | the doctor's own name (both required, up to 60 characters each); `display_name` becomes "last first" |
+| `PUT /v1/settings/card-template` `{template}` | stores the clinic's template, up to 20,000 characters; an empty one removes it. Any doctor of the clinic may change it. Audited with its length, never its words |
+| `POST /v1/appointments/{id}/template-text` | `{status, text}`: `ready` (by the template), `no_template` or `failed` (the card's own text) |
+
 ## Recordings in S3
 
 Audio never passes through the API. The desktop app uploads it straight to the bucket in parts, and the ASR service downloads it by a temporary link.

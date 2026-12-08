@@ -24,6 +24,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/patients"
+	"github.com/nikenesx/aura-server/internal/settings"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/store/storetest"
 	"github.com/nikenesx/aura-server/internal/vetmanager"
@@ -120,7 +121,7 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 	patientsService := patients.NewService(db, registry)
 	worker.EnablePatients(patientsService)
 	h.Patients = patientsService
-	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, patients.NewHandler(patientsService, db)))
+	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, patients.NewHandler(patientsService, db), settings.NewHandler(db)))
 	t.Cleanup(srv.Close)
 	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID, handler: h, cards: cards}
 }

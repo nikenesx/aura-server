@@ -48,13 +48,15 @@ type userView struct {
 	ID          string     `json:"id"`
 	Username    string     `json:"username"`
 	DisplayName string     `json:"display_name"`
+	LastName    string     `json:"last_name"`
+	FirstName   string     `json:"first_name"`
 	Role        string     `json:"role"`
 	Clinic      clinicView `json:"clinic"`
 }
 
 func view(u store.User) userView {
 	return userView{
-		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, Role: u.Role,
+		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName, LastName: u.LastName, FirstName: u.FirstName, Role: u.Role,
 		Clinic: clinicView{ID: u.ClinicID, Name: u.ClinicName},
 	}
 }

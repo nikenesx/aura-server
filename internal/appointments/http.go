@@ -47,6 +47,15 @@ type Store interface {
 	SaveCardOnly(ctx context.Context, id string, card json.RawMessage) error
 	CreateReview(ctx context.Context, n store.NewReview) (store.Review, bool, error)
 	LatestReview(ctx context.Context, appointmentID string) (store.Review, error)
+	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
+	TemplateText(ctx context.Context, appointmentID string) (hash, text string, err error)
+	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+}
+
+// Layouter lays a card's text out by the clinic's template. Nil when the server
+// runs without an LLM: the card is then copied as it is.
+type Layouter interface {
+	Layout(ctx context.Context, template, cardText string) (string, error)
 }
 
 // Patients finds the patient a recording is about and the history that goes
@@ -81,6 +90,8 @@ type Handler struct {
 	worker Worker
 	// Patients is optional: without it a patient named in a request is refused.
 	Patients Patients
+	// Layout makes the copyable text by the clinic's card template.
+	Layout Layouter
 	// ReviewClinics, when not empty, limits card reviews to those clinics (ids):
 	// a pilot before everybody gets the button. ReviewModel is recorded with
 	// each review.
@@ -116,6 +127,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Put("/v1/appointments/{id}/card", h.SaveCard)
 	r.Put("/v1/appointments/{id}/patient", h.SetPatient)
 	r.Post("/v1/appointments/{id}/card/regenerate", h.Regenerate)
+	r.Post("/v1/appointments/{id}/template-text", h.TemplateText)
 	r.Post("/v1/appointments/{id}/review", h.RequestReview)
 	r.Get("/v1/appointments/{id}/review", h.GetReview)
 	r.Get("/v1/appointments/{id}/audio", h.Audio)

@@ -37,6 +37,8 @@ type User struct {
 	Username     string
 	PasswordHash string
 	DisplayName  string
+	LastName     string
+	FirstName    string
 	Email        string
 	Role         string
 	IsActive     bool
@@ -61,12 +63,12 @@ type Session struct {
 	UserAgent string
 }
 
-const userColumns = `u.id, u.clinic_id, c.name, u.username::text, u.password_hash, u.display_name, COALESCE(u.email::text, ''),
+const userColumns = `u.id, u.clinic_id, c.name, u.username::text, u.password_hash, u.display_name, u.last_name, u.first_name, COALESCE(u.email::text, ''),
 	u.role, u.is_active, u.failed_logins, u.locked_until, u.last_login_at, u.created_at`
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.ClinicID, &u.ClinicName, &u.Username, &u.PasswordHash, &u.DisplayName, &u.Email,
+	err := row.Scan(&u.ID, &u.ClinicID, &u.ClinicName, &u.Username, &u.PasswordHash, &u.DisplayName, &u.LastName, &u.FirstName, &u.Email,
 		&u.Role, &u.IsActive, &u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt)
 	if err != nil {
 		return User{}, mapErr(err)
@@ -114,11 +116,13 @@ func (s *DB) CreateUser(ctx context.Context, u User) (User, error) {
 	if !validID(u.ClinicID) {
 		return User{}, ErrNotFound
 	}
+	last, first := SplitName(u.DisplayName)
+	u.LastName, u.FirstName = last, first
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO users (id, clinic_id, username, password_hash, display_name, email, role)
-		 SELECT $1, c.id, $3, $4, $5, $6, $7 FROM clinics c WHERE c.id = $2 AND c.archived_at IS NULL
+		`INSERT INTO users (id, clinic_id, username, password_hash, display_name, last_name, first_name, email, role)
+		 SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9 FROM clinics c WHERE c.id = $2 AND c.archived_at IS NULL
 		 RETURNING created_at`,
-		u.ID, u.ClinicID, u.Username, u.PasswordHash, u.DisplayName, email, u.Role).Scan(&u.CreatedAt)
+		u.ID, u.ClinicID, u.Username, u.PasswordHash, u.DisplayName, last, first, email, u.Role).Scan(&u.CreatedAt)
 	if err != nil {
 		return User{}, mapErr(err)
 	}

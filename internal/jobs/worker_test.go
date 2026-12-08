@@ -520,3 +520,78 @@ func TestUnavailableLLMKeepsTheCardQueued(t *testing.T) {
 		t.Fatalf("expected retries, got %d calls", cards.calls.Load())
 	}
 }
+
+type fakeLayouter struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (f *fakeLayouter) Layout(_ context.Context, template, cardText string) (string, error) {
+	f.calls.Add(1)
+	if f.err != nil {
+		return "", f.err
+	}
+	return template + "|" + cardText, nil
+}
+
+func TestCardIsLaidOutByTheClinicTemplate(t *testing.T) {
+	e := newEnv(t)
+	if err := e.db.SetCardTemplate(context.Background(), e.clinicID, e.user.ID, "ШАБЛОН"); err != nil {
+		t.Fatal(err)
+	}
+	id := e.addRecording(t)
+	layout := &fakeLayouter{}
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(&fakeCards{})
+	w.EnableTemplates(e.db, layout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		hash, text, err := e.db.TemplateText(context.Background(), id)
+		if err == nil {
+			if text != "ШАБЛОН|ok" || hash != card.LayoutHash("ШАБЛОН", "ok") {
+				t.Fatalf("kept: %q %q", hash, text)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no laid-out card was kept: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestNoTemplateOrFailedLayoutLeavesTheCardAlone(t *testing.T) {
+	e := newEnv(t)
+	layout := &fakeLayouter{}
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(&fakeCards{})
+	w.EnableTemplates(e.db, layout)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := e.addRecording(t)
+	w.Notify()
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if layout.calls.Load() != 0 {
+		t.Fatalf("a clinic without a template must not ask the model: %d calls", layout.calls.Load())
+	}
+
+	// The model failing keeps the card done.
+	_ = e.db.SetCardTemplate(context.Background(), e.clinicID, e.user.ID, "ШАБЛОН")
+	layout.err = errors.New("llm down")
+	id2 := e.addRecording(t)
+	w.Notify()
+	a := waitFor(t, e.db, id2, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if a.Card == nil || a.CardError != "" {
+		t.Fatalf("the card must survive: %+v", a)
+	}
+}

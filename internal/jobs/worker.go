@@ -107,12 +107,31 @@ type Patients interface {
 	Adopt(ctx context.Context, a store.Appointment, cardJSON json.RawMessage) (store.Patient, error)
 }
 
+// Templates lets the card stage lay a finished card out by the clinic's
+// template right away, so copying it later is instant.
+type Templates interface {
+	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
+	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+}
+
+// Layouter lays a card's text out by a template.
+type Layouter interface {
+	Layout(ctx context.Context, template, cardText string) (string, error)
+}
+
+// layoutTimeout bounds laying a card out after it is made: the card itself is
+// already saved, this is a head start for the doctor.
+const layoutTimeout = 2 * time.Minute
+
 type Worker struct {
 	db       Appointments
 	audio    Recordings
 	runner   Runner
 	cards    CardMaker
 	patients Patients
+
+	templates Templates
+	layouter  Layouter
 
 	reviews  Reviews
 	reviewer ReviewMaker
@@ -187,6 +206,12 @@ func (w *Worker) EnableCards(maker CardMaker) {
 // new patients. Call it before Start; without it cards go without either.
 func (w *Worker) EnablePatients(p Patients) {
 	w.patients = p
+}
+
+// EnableTemplates makes the card stage lay each new card out by the clinic's
+// template, when it has one. Call it before Start.
+func (w *Worker) EnableTemplates(t Templates, l Layouter) {
+	w.templates, w.layouter = t, l
 }
 
 func (w *Worker) CardsEnabled() bool {
@@ -554,7 +579,36 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
+	w.layOut(ctx, a, c.Text)
 	return nil
+}
+
+// layOut prepares the card by the clinic's template. A failure only costs the
+// head start: the desktop asks again when the doctor opens the appointment.
+func (w *Worker) layOut(ctx context.Context, a store.Appointment, cardText string) {
+	if w.templates == nil || w.layouter == nil || cardText == "" {
+		return
+	}
+	cs, err := w.templates.ClinicSettings(ctx, a.ClinicID)
+	if err != nil || cs.CardTemplate == "" {
+		if err != nil {
+			slog.Warn("read clinic template", "id", a.ID, "error", err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, layoutTimeout)
+	defer cancel()
+	started := time.Now()
+	text, err := w.layouter.Layout(ctx, cs.CardTemplate, cardText)
+	if err != nil {
+		slog.Warn("lay card out by template", "id", a.ID, "error", err)
+		return
+	}
+	if err := w.templates.SaveTemplateText(ctx, a.ID, card.LayoutHash(cs.CardTemplate, cardText), text); err != nil {
+		slog.Warn("keep template text", "id", a.ID, "error", err)
+		return
+	}
+	slog.Info("template done", "id", a.ID, "seconds", time.Since(started).Seconds())
 }
 
 // patientSnapshot reads the patient header saved with the appointment, with the

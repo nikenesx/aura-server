@@ -24,6 +24,9 @@ import (
 // ErrNotFound means the row does not exist or belongs to another user.
 var ErrNotFound = errors.New("not found")
 
+// ErrTooLong means a value is longer than the store allows.
+var ErrTooLong = errors.New("too long")
+
 // ErrConflict means a unique constraint was violated (for example, a username that is taken).
 var ErrConflict = errors.New("already exists")
 

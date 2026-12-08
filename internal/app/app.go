@@ -21,6 +21,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/secretbox"
 	"github.com/nikenesx/aura-server/internal/server"
+	"github.com/nikenesx/aura-server/internal/settings"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/transcribe"
 	"github.com/nikenesx/aura-server/internal/vetmanager"
@@ -88,9 +89,13 @@ func Run() error {
 		ASROK: asr.Healthy,
 		S3OK:  health.Cached(30*time.Second, recordings.Ping),
 	}
+	var layout appointments.Layouter
 	if cfg.LLMURL != "" {
 		model := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMTimeout)
-		worker.EnableCards(card.NewGenerator(model, card.VetAppointment))
+		cards := card.NewGenerator(model, card.VetAppointment)
+		worker.EnableCards(cards)
+		worker.EnableTemplates(db, cards)
+		layout = cards
 		if cfg.ReviewEnabled {
 			worker.EnableReviews(db, review.NewGenerator(model, cfg.LLMModel, cfg.ReviewMaxPromptTokens))
 			worker.SetReviewWaitMax(cfg.ReviewWaitMax)
@@ -119,6 +124,7 @@ func Run() error {
 
 	appointmentsHandler := appointments.NewHandler(db, recordings, worker)
 	appointmentsHandler.Patients = patientsService
+	appointmentsHandler.Layout = layout
 	appointmentsHandler.MaxUpload = cfg.MaxUploadBytes
 	appointmentsHandler.UploadTimeout = cfg.UploadTimeout
 	appointmentsHandler.PartSize = cfg.UploadPartSize
@@ -132,7 +138,7 @@ func Run() error {
 		}
 	}
 
-	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler)
+	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler, settings.NewHandler(db))
 	srv := server.New(cfg, router)
 
 	// Order matters: stop taking requests, then stop the worker and the
