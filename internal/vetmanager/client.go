@@ -322,3 +322,55 @@ func (c *Client) Search(ctx context.Context, query string, limit int) ([]SearchR
 	}
 	return out, nil
 }
+
+// RecentPatients returns the patients who had a visit that starts in [from, to),
+// the latest visit first, each once, at most max of them. Deleted visits do not count.
+func (c *Client) RecentPatients(ctx context.Context, from, to time.Time, max int) ([]Pet, error) {
+	key := fmt.Sprintf("recent|%d|%d|%d", from.Unix()/3600, to.Unix()/3600, max)
+	return cached(c, key, patientTTL, func() ([]Pet, error) {
+		q := url.Values{
+			"filter": {filterParam(
+				cond{"admission_date", from.In(c.loc).Format(timeLayout), ">="},
+				cond{"admission_date", to.In(c.loc).Format(timeLayout), "<"},
+			)},
+			"sort": {sortParam("admission_date", "DESC")},
+		}
+		raw, err := list[rawAdmission](ctx, c, "/rest/api/admission", "admission", q, 1000)
+		if err != nil {
+			return nil, err
+		}
+		seen := map[int64]bool{}
+		var out []Pet
+		for _, a := range raw {
+			if a.Status == "deleted" {
+				continue
+			}
+			pet, ok := a.pet(c.loc)
+			if !ok || seen[pet.ID] {
+				continue
+			}
+			seen[pet.ID] = true
+			out = append(out, pet)
+			if len(out) >= max {
+				break
+			}
+		}
+		return out, nil
+	})
+}
+
+// MedicalCardsSince is the patient's medical history from the given moment on,
+// the latest entry first.
+func (c *Client) MedicalCardsSince(ctx context.Context, petID int64, since time.Time) ([]MedicalCard, error) {
+	all, err := c.MedicalCards(ctx, petID, 50)
+	if err != nil {
+		return nil, err
+	}
+	var out []MedicalCard
+	for _, m := range all {
+		if !m.At.Before(since) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}

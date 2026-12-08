@@ -116,7 +116,7 @@ type Templates interface {
 
 // Layouter lays a card's text out by a template.
 type Layouter interface {
-	Layout(ctx context.Context, template, cardText string) (string, error)
+	Layout(ctx context.Context, template, cardText, transcript string) (string, error)
 }
 
 // layoutTimeout bounds laying a card out after it is made: the card itself is
@@ -579,13 +579,13 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
-	w.layOut(ctx, a, c.Text)
+	w.layOut(ctx, a, c.Text, card.TranscriptLines(lines, roles))
 	return nil
 }
 
 // layOut prepares the card by the clinic's template. A failure only costs the
 // head start: the desktop asks again when the doctor opens the appointment.
-func (w *Worker) layOut(ctx context.Context, a store.Appointment, cardText string) {
+func (w *Worker) layOut(ctx context.Context, a store.Appointment, cardText, transcript string) {
 	if w.templates == nil || w.layouter == nil || cardText == "" {
 		return
 	}
@@ -599,12 +599,12 @@ func (w *Worker) layOut(ctx context.Context, a store.Appointment, cardText strin
 	ctx, cancel := context.WithTimeout(ctx, layoutTimeout)
 	defer cancel()
 	started := time.Now()
-	text, err := w.layouter.Layout(ctx, cs.CardTemplate, cardText)
+	text, err := w.layouter.Layout(ctx, cs.CardTemplate, cardText, transcript)
 	if err != nil {
 		slog.Warn("lay card out by template", "id", a.ID, "error", err)
 		return
 	}
-	if err := w.templates.SaveTemplateText(ctx, a.ID, card.LayoutHash(cs.CardTemplate, cardText), text); err != nil {
+	if err := w.templates.SaveTemplateText(ctx, a.ID, card.LayoutHash(cs.CardTemplate, cardText, transcript), text); err != nil {
 		slog.Warn("keep template text", "id", a.ID, "error", err)
 		return
 	}

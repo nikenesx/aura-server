@@ -292,3 +292,27 @@ type envelope struct {
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
 }
+
+// rawAdmission is a scheduled visit; only the pet it names is read from it.
+type rawAdmission struct {
+	Date      string     `json:"admission_date"`
+	Status    string     `json:"status"`
+	PatientID flexInt    `json:"patient_id"`
+	Pet       *rawPet    `json:"pet"`
+	Client    *rawClient `json:"client"`
+}
+
+// pet is the visit's patient, with the owner's name; false when the visit names none.
+func (a rawAdmission) pet(loc *time.Location) (Pet, bool) {
+	var out Pet
+	if a.Pet != nil {
+		out = a.Pet.pet(loc)
+	}
+	if out.ID == 0 {
+		out.ID = int64(a.PatientID)
+	}
+	if out.OwnerName == "" {
+		out.OwnerName = a.Client.name()
+	}
+	return out, out.ID != 0
+}

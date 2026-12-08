@@ -222,3 +222,19 @@ func (g *Registry) build(ctx context.Context, clinicID, userID string) (*Client,
 		BaseURL: base, APIKey: string(key), TimeZone: in.TimeZone, HTTP: g.hc, Cache: g.cache, Scope: scope, Domain: in.Domain,
 	})
 }
+
+// Forget drops what is kept for a clinic: its clients and its cached answers.
+// Call it after the clinic's connection changed, so the change is used at once.
+func (g *Registry) Forget(clinicID string) {
+	g.mu.Lock()
+	for k := range g.clients {
+		if strings.HasPrefix(k, clinicID+"/") {
+			delete(g.clients, k)
+		}
+	}
+	g.mu.Unlock()
+	g.cache.forgetPrefix(clinicID + "|")
+}
+
+// Resolver is how the registry finds clinics' addresses.
+func (g *Registry) Resolver() HostResolver { return g.resolver }

@@ -60,7 +60,8 @@ func (h *Handler) TemplateText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash := card.LayoutHash(cs.CardTemplate, c.Text)
+	transcript := card.TranscriptText(a.Transcript, a.Roles)
+	hash := card.LayoutHash(cs.CardTemplate, c.Text, transcript)
 	if got, text, err := h.db.TemplateText(r.Context(), a.ID); err == nil && got == hash {
 		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutReady, Text: text})
 		return
@@ -74,7 +75,7 @@ func (h *Handler) TemplateText(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), layoutTimeout)
 	defer cancel()
-	text, err := h.Layout.Layout(ctx, cs.CardTemplate, c.Text)
+	text, err := h.Layout.Layout(ctx, cs.CardTemplate, c.Text, transcript)
 	if err != nil {
 		slog.Warn("lay card out by template", "id", a.ID, "error", err)
 		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutFailed, Text: c.Text})

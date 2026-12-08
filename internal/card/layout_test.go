@@ -4,14 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/nikenesx/aura-server/internal/llm"
 )
 
 func TestLayout(t *testing.T) {
 	m := &fakeModel{reply: `{"text": "  Жалобы: зуд\nАнамнез: —  "}`}
 	g := NewGenerator(m, VetAppointment)
-	got, err := g.Layout(context.Background(), "Жалобы:\nАнамнез:", "Жалобы: зуд")
+	got, err := g.Layout(context.Background(), "Жалобы:\nАнамнез:", "Жалобы: зуд", "")
 	if err != nil || got != "Жалобы: зуд\nАнамнез: —" {
 		t.Fatalf("layout: %q, %v", got, err)
 	}
@@ -24,20 +30,20 @@ func TestLayout(t *testing.T) {
 
 func TestLayoutRefusesNothingToLayOut(t *testing.T) {
 	g := NewGenerator(&fakeModel{reply: `{"text": " "}`}, VetAppointment)
-	if _, err := g.Layout(context.Background(), "", "card"); !errors.Is(err, ErrEmptyLayout) {
+	if _, err := g.Layout(context.Background(), "", "card", ""); !errors.Is(err, ErrEmptyLayout) {
 		t.Fatalf("no template: %v", err)
 	}
-	if _, err := g.Layout(context.Background(), "tpl", "  "); !errors.Is(err, ErrEmptyLayout) {
+	if _, err := g.Layout(context.Background(), "tpl", "  ", ""); !errors.Is(err, ErrEmptyLayout) {
 		t.Fatalf("no card: %v", err)
 	}
-	if _, err := g.Layout(context.Background(), "tpl", "card"); !errors.Is(err, ErrEmptyLayout) {
+	if _, err := g.Layout(context.Background(), "tpl", "card", ""); !errors.Is(err, ErrEmptyLayout) {
 		t.Fatalf("empty answer: %v", err)
 	}
 }
 
 func TestLayoutHash(t *testing.T) {
-	base := LayoutHash("tpl", "card")
-	if base != LayoutHash("tpl", "card") || base == LayoutHash("tpl2", "card") || base == LayoutHash("tpl", "card2") {
+	base := LayoutHash("tpl", "card", "")
+	if base != LayoutHash("tpl", "card", "") || base == LayoutHash("tpl2", "card", "") || base == LayoutHash("tpl", "card2", "") || base == LayoutHash("tpl", "card", "речь") {
 		t.Fatal("the hash must follow both the template and the card")
 	}
 }
@@ -111,7 +117,7 @@ func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
 func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 	m := &fakeModel{reply: slotsReply("Зуд", "2 недели", "—", "нет", "—", "—", "—", "Чистые уши")}
 	g := NewGenerator(m, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели")
+	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +135,7 @@ func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 	}
 	// A short answer list is padded with dashes instead of failing the copy.
 	m2 := &fakeModel{reply: slotsReply("Зуд")}
-	got, err = NewGenerator(m2, VetAppointment).Layout(context.Background(), clinicTemplate, "card")
+	got, err = NewGenerator(m2, VetAppointment).Layout(context.Background(), clinicTemplate, "card", "")
 	if err != nil || !strings.Contains(got, "Сколько времени назад заметил:\n—") {
 		t.Fatalf("short answer: %v\n%s", err, got)
 	}
@@ -155,7 +161,7 @@ func TestLayoutDropsAnEchoedQuestion(t *testing.T) {
 		"[строка]", "", "норма", "Чистые уши",
 	}
 	g := NewGenerator(&fakeModel{reply: slotsReply(echo...)}, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "card")
+	got, err := g.Layout(context.Background(), clinicTemplate, "card", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,5 +190,66 @@ func TestCleanAnswerKeepsRealAnswers(t *testing.T) {
 		if got := cleanAnswer(c.answer, []string{c.label, "Другое:"}); got != c.want {
 			t.Errorf("cleanAnswer(%q, %q) = %q, want %q", c.answer, c.label, got, c.want)
 		}
+	}
+}
+
+// batchModel answers every batch with a dash per field and remembers what it was asked.
+type batchModel struct {
+	mu    sync.Mutex
+	asks  []string
+	sizes []int
+}
+
+func (b *batchModel) JSONStream(_ context.Context, messages []llm.Message, _ string, schema any, _ llm.Sampling, _ func(int)) (json.RawMessage, error) {
+	n := schema.(map[string]any)["properties"].(map[string]any)["slots"].(map[string]any)["maxItems"].(int)
+	user := messages[1].Content
+	b.mu.Lock()
+	b.asks = append(b.asks, user)
+	b.sizes = append(b.sizes, n)
+	b.mu.Unlock()
+	// The field numbers asked for: "Поле N (".
+	var items []string
+	for _, m := range regexp.MustCompile(`Поле (\d+) \(`).FindAllStringSubmatch(user, -1) {
+		items = append(items, `{"n":`+m[1]+`,"answer":"ответ `+m[1]+`"}`)
+	}
+	return json.RawMessage(`{"slots":[` + strings.Join(items, ",") + `]}`), nil
+}
+
+func TestLayoutSplitsFieldsIntoBatchesAndShowsTheTranscript(t *testing.T) {
+	var tpl strings.Builder
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&tpl, "Вопрос %d:\n{{{textarea}}}\n", i)
+	}
+	m := &batchModel{}
+	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl.String(), "карта", "врач: ЧСС 120")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Ints(m.sizes) // the batches run side by side
+	if len(m.asks) != 3 || m.sizes[0] != 6 || m.sizes[1] != 12 || m.sizes[2] != 12 {
+		t.Fatalf("batches: %v", m.sizes)
+	}
+	for _, ask := range m.asks {
+		if !strings.Contains(ask, "РАСШИФРОВКА:\nврач: ЧСС 120") {
+			t.Fatalf("no transcript:\n%s", ask)
+		}
+	}
+	// Every field gets its own answer, whatever batch it was in.
+	for _, want := range []string{"Вопрос 1:\nответ 1\n", "Вопрос 13:\nответ 13\n", "Вопрос 30:\nответ 30"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}
+
+func TestTranscriptText(t *testing.T) {
+	got := TranscriptText(
+		json.RawMessage(`{"phrases":[{"speaker":"s0","text":"ЧСС 120"},{"speaker":"s1","text":" Чешется "}]}`),
+		json.RawMessage(`{"s0":"doctor","s1":"owner"}`))
+	if got != "врач: ЧСС 120\nвладелец: Чешется" {
+		t.Fatalf("got %q", got)
+	}
+	if TranscriptText(json.RawMessage(`nope`), nil) != "" {
+		t.Fatal("an unreadable transcript is empty")
 	}
 }

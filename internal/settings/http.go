@@ -25,10 +25,16 @@ type Store interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	SetCardTemplate(ctx context.Context, clinicID, userID, template string) error
 	SetUserName(ctx context.Context, userID, last, first string) error
+	Integration(ctx context.Context, clinicID string) (store.Integration, error)
+	UpsertIntegration(ctx context.Context, in store.Integration) error
+	DisableIntegration(ctx context.Context, clinicID string) error
 	Audit(ctx context.Context, e store.Event) error
 }
 
-type Handler struct{ db Store }
+type Handler struct {
+	db Store
+	vm *VetManager
+}
 
 func NewHandler(db Store) *Handler { return &Handler{db: db} }
 
@@ -36,6 +42,8 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/v1/settings", h.Get)
 	r.Put("/v1/settings/profile", h.SetProfile)
 	r.Put("/v1/settings/card-template", h.SetCardTemplate)
+	r.Put("/v1/settings/vetmanager", h.SetVetManager)
+	r.Delete("/v1/settings/vetmanager", h.DeleteVetManager)
 }
 
 type view struct {
@@ -45,6 +53,8 @@ type view struct {
 	CardTemplate          string     `json:"card_template"`
 	CardTemplateUpdatedAt *time.Time `json:"card_template_updated_at"`
 	CardTemplateUpdatedBy string     `json:"card_template_updated_by,omitempty"`
+	// The clinic's VetManager connection; the key is never sent back.
+	VetManager *vmView `json:"vetmanager"`
 }
 
 func (h *Handler) view(ctx context.Context, user store.User) (view, error) {
@@ -55,6 +65,7 @@ func (h *Handler) view(ctx context.Context, user store.User) (view, error) {
 	return view{
 		LastName: user.LastName, FirstName: user.FirstName,
 		CardTemplate: cs.CardTemplate, CardTemplateUpdatedAt: cs.UpdatedAt, CardTemplateUpdatedBy: cs.UpdatedByName,
+		VetManager: h.vmView(ctx, user.ClinicID),
 	}, nil
 }
 

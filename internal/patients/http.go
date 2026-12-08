@@ -33,6 +33,7 @@ func NewHandler(svc *Service, audit Auditor) *Handler { return &Handler{svc: svc
 
 func (h *Handler) Routes(r chi.Router) {
 	r.Get("/v1/patients", h.Search)
+	r.Get("/v1/patients/visits", h.Visits)
 }
 
 const (
@@ -86,8 +87,18 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{}
-	if utf8.RuneCountInString(query) >= vmSearchMin {
-		found, domain, err := h.searchVM(r.Context(), user.ClinicID, user.ID, query)
+	if query == "" || utf8.RuneCountInString(query) >= vmSearchMin {
+		var (
+			found  []hitView
+			domain string
+			err    error
+		)
+		if query == "" {
+			// No query: whoever was at the clinic in the last three months.
+			found, domain, err = h.recentVM(r.Context(), user.ClinicID, user.ID)
+		} else {
+			found, domain, err = h.searchVM(r.Context(), user.ClinicID, user.ID, query)
+		}
 		switch {
 		case err == nil:
 			// Pets already among the clinic's patients, in this doctor's VetManager account, are not offered twice.
@@ -138,4 +149,74 @@ func (h *Handler) searchVM(ctx context.Context, clinicID, userID, query string) 
 		}
 	}
 	return out, c.Domain(), nil
+}
+
+// recentVM lists the pets that had a visit in VetManager in the last three months.
+func (h *Handler) recentVM(ctx context.Context, clinicID, userID string) ([]hitView, string, error) {
+	c, err := h.svc.client(ctx, clinicID, userID)
+	if err != nil {
+		return nil, "", err
+	}
+	now := time.Now()
+	pets, err := c.RecentPatients(ctx, now.Add(-visitWindow), now.Add(24*time.Hour), recentMax)
+	if err != nil {
+		return nil, "", err
+	}
+	out := make([]hitView, 0, len(pets))
+	for _, pet := range pets {
+		id := pet.ID
+		out = append(out, hitView{VMPetID: &id, Name: pet.Name, Species: pet.Species, Breed: pet.Breed, OwnerName: pet.OwnerName})
+	}
+	return out, c.Domain(), nil
+}
+
+// recentMax bounds the list of recent VetManager patients.
+const recentMax = 100
+
+// Visits lists a patient's appointments of the last three months, from Aura
+// and VetManager, for the doctor to tick the ones the card should know about.
+// The patient is ?id= (the clinic's own) or ?vm_pet_id= (a pet only
+// VetManager has). A VetManager that does not answer shows as
+// "vetmanager":"unavailable" beside what Aura has.
+func (h *Handler) Visits(w http.ResponseWriter, r *http.Request) {
+	user, _ := auth.UserFrom(r.Context())
+	var (
+		p       *store.Patient
+		vmPetID int64
+	)
+	switch id := r.URL.Query().Get("id"); {
+	case id != "":
+		found, err := h.svc.db.Patient(r.Context(), user.ClinicID, id)
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteErrorCode(w, http.StatusNotFound, "patient not found", "patient_not_found")
+			return
+		}
+		if err != nil {
+			slog.Error("read patient", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		p = &found
+	default:
+		n, err := strconv.ParseInt(r.URL.Query().Get("vm_pet_id"), 10, 64)
+		if err != nil || n <= 0 {
+			httpx.WriteError(w, http.StatusBadRequest, "?id= or ?vm_pet_id= is required")
+			return
+		}
+		vmPetID = n
+	}
+	visits, partial, err := h.svc.Visits(r.Context(), user.ClinicID, user.ID, p, vmPetID, time.Now())
+	if err != nil {
+		slog.Error("list visits", "error", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	resp := map[string]any{"items": visits}
+	if visits == nil {
+		resp["items"] = []Visit{}
+	}
+	if partial {
+		resp["vetmanager"] = "unavailable"
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }

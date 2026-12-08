@@ -76,10 +76,10 @@ func TestSetPatientOnAppointment(t *testing.T) {
 	p, _ := e.DB.CreatePatient(ctx, store.Patient{ClinicID: u.ClinicID, Name: "Муся"})
 	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
 
-	if err := e.DB.SetPatient(ctx, id, other.ID, &p.ID, false, nil, nil); !errors.Is(err, store.ErrNotFound) {
+	if err := e.DB.SetPatient(ctx, id, other.ID, &p.ID, false, nil, nil, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("foreign appointment: %v", err)
 	}
-	if err := e.DB.SetPatient(ctx, id, u.ID, &p.ID, true, json.RawMessage(`{"name":"Муся"}`), json.RawMessage(`{"items":[]}`)); err != nil {
+	if err := e.DB.SetPatient(ctx, id, u.ID, &p.ID, true, nil, json.RawMessage(`{"name":"Муся"}`), json.RawMessage(`{"items":[]}`)); err != nil {
 		t.Fatal(err)
 	}
 	a, _ := e.DB.Appointment(ctx, id, u.ID)
@@ -95,7 +95,7 @@ func TestSetPatientOnAppointment(t *testing.T) {
 		t.Fatalf("list: %+v, %v", list, err)
 	}
 
-	if err := e.DB.SetPatient(ctx, id, u.ID, nil, false, nil, nil); err != nil {
+	if err := e.DB.SetPatient(ctx, id, u.ID, nil, false, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	a, _ = e.DB.Appointment(ctx, id, u.ID)

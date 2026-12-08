@@ -526,7 +526,7 @@ type fakeLayouter struct {
 	calls atomic.Int32
 }
 
-func (f *fakeLayouter) Layout(_ context.Context, template, cardText string) (string, error) {
+func (f *fakeLayouter) Layout(_ context.Context, template, cardText, _ string) (string, error) {
 	f.calls.Add(1)
 	if f.err != nil {
 		return "", f.err
@@ -549,13 +549,13 @@ func TestCardIsLaidOutByTheClinicTemplate(t *testing.T) {
 	if err := w.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	done := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		hash, text, err := e.db.TemplateText(context.Background(), id)
 		if err == nil {
-			if text != "ШАБЛОН|ok" || hash != card.LayoutHash("ШАБЛОН", "ok") {
+			if text != "ШАБЛОН|ok" || hash != card.LayoutHash("ШАБЛОН", "ok", card.TranscriptText(done.Transcript, done.Roles)) {
 				t.Fatalf("kept: %q %q", hash, text)
 			}
 			return

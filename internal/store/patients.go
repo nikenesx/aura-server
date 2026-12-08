@@ -155,7 +155,7 @@ func (s *DB) PatientAppointments(ctx context.Context, patientID string, before t
 // SetPatient points an appointment at a patient (nil: none), switches its
 // history off or on and stores the header snapshot and the history the card
 // will be made with. The appointment must be the user's.
-func (s *DB) SetPatient(ctx context.Context, id, userID string, patientID *string, historyOff bool, snapshot, history json.RawMessage) error {
+func (s *DB) SetPatient(ctx context.Context, id, userID string, patientID *string, historyOff bool, historyKeys []string, snapshot, history json.RawMessage) error {
 	if !validID(id) || !validID(userID) {
 		return ErrNotFound
 	}
@@ -164,8 +164,8 @@ func (s *DB) SetPatient(ctx context.Context, id, userID string, patientID *strin
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
-			`UPDATE appointments SET patient_id = $3, history_off = $4, updated_at = now() WHERE id = $1 AND user_id = $2`,
-			id, userID, patientID, historyOff)
+			`UPDATE appointments SET patient_id = $3, history_off = $4, history_keys = $5, updated_at = now() WHERE id = $1 AND user_id = $2`,
+			id, userID, patientID, historyOff, historyKeys)
 		if err != nil {
 			return mapErr(err)
 		}

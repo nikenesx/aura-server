@@ -1,6 +1,7 @@
 package vetmanager
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,4 +56,18 @@ func (c *Cache) set(key string, value any, ttl time.Duration) {
 		}
 	}
 	c.m[key] = cacheEntry{value: value, expires: c.now().Add(ttl)}
+}
+
+// forgetPrefix drops every answer whose key starts with prefix.
+func (c *Cache) forgetPrefix(prefix string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k := range c.m {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.m, k)
+		}
+	}
 }

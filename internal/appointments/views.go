@@ -48,7 +48,9 @@ type detailView struct {
 	PatientID  *string         `json:"patient_id"`
 	Patient    json.RawMessage `json:"patient"`
 	UseHistory bool            `json:"use_history"`
-	History    json.RawMessage `json:"history"`
+	// HistoryKeys are the earlier appointments the doctor ticked; null when they were never asked.
+	HistoryKeys []string        `json:"history_keys"`
+	History     json.RawMessage `json:"history"`
 	// Review is the state of the card review, null when none was asked for.
 	Review *reviewBadge `json:"review"`
 }
@@ -71,10 +73,11 @@ func detail(a store.Appointment) detailView {
 		CardEditedAt: a.CardEditedAt,
 		CardError:    a.CardError,
 
-		PatientID:  a.PatientID,
-		Patient:    orNull(a.Patient),
-		UseHistory: !a.HistoryOff,
-		History:    orNull(a.History),
+		PatientID:   a.PatientID,
+		Patient:     orNull(a.Patient),
+		UseHistory:  !a.HistoryOff,
+		HistoryKeys: a.HistoryKeys,
+		History:     orNull(a.History),
 	}
 }
 

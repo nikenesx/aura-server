@@ -143,7 +143,7 @@ func TestHistoryJoinsAuraAndVetManagerNewestFirst(t *testing.T) {
 	}}
 	svc := NewService(db, fakeVM{c: vmServer(t, map[string]string{"/rest/api/MedicalCards": medcards})})
 
-	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"))
+	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestHistoryWithoutVetManagerIsNotPartial(t *testing.T) {
 	p := store.Patient{ID: "p1", ClinicID: "c1", VMPetID: &pet}
 	db := &fakeStore{appointment: []store.Appointment{{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")}}}
 	for name, vm := range map[string]VM{"not connected": fakeVM{err: vetmanager.ErrNotConnected}, "no integration": nil} {
-		h, err := NewService(db, vm).History(context.Background(), "u1", p, ts("2026-12-08 12:00"))
+		h, err := NewService(db, vm).History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
 		if err != nil || len(h.Items) != 1 || h.Partial {
 			t.Errorf("%s: %+v, %v", name, h, err)
 		}
@@ -181,7 +181,7 @@ func TestHistoryIsPartialWhenVetManagerFails(t *testing.T) {
 	p := store.Patient{ID: "p1", ClinicID: "c1", VMPetID: &pet}
 	db := &fakeStore{appointment: []store.Appointment{{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")}}}
 	svc := NewService(db, fakeVM{c: vmServer(t, nil)}) // every route answers 404
-	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"))
+	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
 	if err != nil || len(h.Items) != 1 || !h.Partial {
 		t.Fatalf("Aura's part must survive: %+v, %v", h, err)
 	}
@@ -191,7 +191,7 @@ func TestPatientWithNoVMPetNeverAsksVetManager(t *testing.T) {
 	p := store.Patient{ID: "p1", ClinicID: "c1"}
 	called := false
 	svc := NewService(&fakeStore{}, vmCounter{called: &called})
-	if h, err := svc.History(context.Background(), "u1", p, time.Now()); err != nil || !h.Empty() || called {
+	if h, err := svc.History(context.Background(), "u1", p, time.Now(), nil); err != nil || !h.Empty() || called {
 		t.Fatalf("%+v, %v, called=%v", h, err, called)
 	}
 }
@@ -321,8 +321,35 @@ func TestHistoryIgnoresVetManagerPetsOfAnotherAccount(t *testing.T) {
 	// The patient's pet lives in account "alpha"; the doctor's client has no domain.
 	p := store.Patient{ID: "p1", ClinicID: "c1", Name: "Муся", VMPetID: &pet, VMDomain: "alpha"}
 	svc := NewService(&fakeStore{}, fakeVM{c: vmServer(t, map[string]string{"/rest/api/MedicalCards": medcards})})
-	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"))
+	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
 	if err != nil || !h.Empty() || h.Partial {
 		t.Fatalf("another account's pet must add nothing and not mark the history partial: %+v %v", h, err)
+	}
+}
+
+func TestHistoryIsMadeOfTheTickedAppointmentsOnly(t *testing.T) {
+	pet := int64(55)
+	p := store.Patient{ID: "p1", ClinicID: "c1", Name: "Муся", VMPetID: &pet}
+	db := &fakeStore{appointment: []store.Appointment{
+		{ID: "a2", CreatedAt: ts("2026-11-20 14:00"), Card: cardJSON(t, "рвота", "гастрит", "4,2 кг")},
+		{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")},
+	}}
+	svc := NewService(db, fakeVM{c: vmServer(t, map[string]string{"/rest/api/MedicalCards": medcards})})
+	before := ts("2026-12-08 12:00")
+
+	h, err := svc.History(context.Background(), "u1", p, before, []string{"aura:a1", "vm:2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, it := range h.Items {
+		ids = append(ids, it.Source+":"+it.At.Format("01-02"))
+	}
+	if want := "vetmanager:11-20 aura:10-01"; strings.Join(ids, " ") != want {
+		t.Fatalf("items = %v, want %s", ids, want)
+	}
+	// Nothing ticked is no history, however much there is.
+	if h, err := svc.History(context.Background(), "u1", p, before, []string{}); err != nil || !h.Empty() {
+		t.Fatalf("empty keys: %v %+v", err, h)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,7 +136,14 @@ func Snapshot(p store.Patient) card.Patient {
 // History collects the patient's appointments before the given moment, the
 // latest first. A VetManager that does not answer costs only its part: the
 // history comes back marked Partial.
-func (s *Service) History(ctx context.Context, userID string, p store.Patient, before time.Time) (*card.History, error) {
+//
+// keys are the earlier appointments the doctor ticked ("aura:<id>", "vm:<id>").
+// Nil means they were never asked: the latest few of each source are used. An
+// empty list is no history at all.
+func (s *Service) History(ctx context.Context, userID string, p store.Patient, before time.Time, keys []string) (*card.History, error) {
+	if keys != nil {
+		return s.chosenHistory(ctx, userID, p, before, keys)
+	}
 	earlier, err := s.db.PatientAppointments(ctx, p.ID, before, auraItems)
 	if err != nil {
 		return nil, err
@@ -175,6 +183,25 @@ func (s *Service) History(ctx context.Context, userID string, p store.Patient, b
 }
 
 func (s *Service) vmHistory(ctx context.Context, userID string, p store.Patient, before time.Time) ([]card.HistoryItem, error) {
+	items, err := s.vmCards(ctx, userID, p, vmItems, time.Time{}, before)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	out := make([]card.HistoryItem, len(items))
+	for i, m := range items {
+		out[i] = m.item
+	}
+	return out, nil
+}
+
+// vmCard is a medical card of VetManager, ready for the history.
+type vmCard struct {
+	id   int64
+	item card.HistoryItem
+}
+
+// vmCards reads the patient's medical cards in [since, before), the latest first.
+func (s *Service) vmCards(ctx context.Context, userID string, p store.Patient, limit int, since, before time.Time) ([]vmCard, error) {
 	c, err := s.client(ctx, p.ClinicID, userID)
 	if err != nil {
 		return nil, err
@@ -186,11 +213,16 @@ func (s *Service) vmHistory(ctx context.Context, userID string, p store.Patient,
 	// A doctor is waiting for the upload to start: VetManager gets little time.
 	ctx, cancel := context.WithTimeout(ctx, historyReach)
 	defer cancel()
-	cards, err := c.MedicalCards(ctx, *p.VMPetID, vmItems)
+	var cards []vetmanager.MedicalCard
+	if since.IsZero() {
+		cards, err = c.MedicalCards(ctx, *p.VMPetID, limit)
+	} else {
+		cards, err = c.MedicalCardsSince(ctx, *p.VMPetID, since)
+	}
 	if err != nil {
 		return nil, err
 	}
-	var out []card.HistoryItem
+	var out []vmCard
 	for _, m := range cards {
 		if !m.At.Before(before) {
 			continue
@@ -205,7 +237,7 @@ func (s *Service) vmHistory(ctx context.Context, userID string, p store.Patient,
 		if m.WeightKg > 0 {
 			it.Weight = fmt.Sprintf("%g кг", m.WeightKg)
 		}
-		out = append(out, it)
+		out = append(out, vmCard{id: m.ID, item: it})
 	}
 	return out, nil
 }
@@ -247,7 +279,7 @@ func (s *Service) HistoryForCard(ctx context.Context, a store.Appointment) (*car
 	if err != nil {
 		return nil, err
 	}
-	h, err := s.History(ctx, a.UserID, p, a.CreatedAt)
+	h, err := s.History(ctx, a.UserID, p, a.CreatedAt, a.HistoryKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -283,4 +315,124 @@ func sexOf(card string) string {
 		return "female"
 	}
 	return ""
+}
+
+// visitWindow is how far back the doctor can look for a card to tick.
+const visitWindow = 90 * 24 * time.Hour
+
+// Visit is an earlier appointment of a patient the doctor may tick.
+type Visit struct {
+	// Key is "aura:<appointment id>" or "vm:<medical card id>".
+	Key    string    `json:"key"`
+	Source string    `json:"source"`
+	At     time.Time `json:"at"`
+	// Title is what the visit was about: the diagnosis, else the complaints.
+	Title string `json:"title"`
+	Note  string `json:"note,omitempty"`
+}
+
+// Visits lists the patient's appointments of the last three months, in Aura and
+// in VetManager, the latest first. A VetManager that does not answer makes the
+// list partial. vmPetID is for a pet the clinic does not have yet.
+func (s *Service) Visits(ctx context.Context, clinicID, userID string, p *store.Patient, vmPetID int64, now time.Time) (visits []Visit, partial bool, err error) {
+	since := now.Add(-visitWindow)
+	vmPatient := store.Patient{ClinicID: clinicID}
+	if p != nil {
+		vmPatient = *p
+		earlier, err := s.db.PatientAppointments(ctx, p.ID, now.Add(time.Minute), 50)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, a := range earlier {
+			if a.CreatedAt.Before(since) {
+				continue
+			}
+			c, err := card.Decode(a.Card)
+			if err != nil {
+				continue
+			}
+			it := card.HistoryFromCard(c, a.ID, a.CreatedAt)
+			visits = append(visits, Visit{Key: "aura:" + a.ID, Source: card.HistoryAura, At: a.CreatedAt, Title: visitTitle(it), Note: it.Complaints})
+		}
+	}
+	if vmPatient.VMPetID == nil && vmPetID != 0 {
+		c, err := s.client(ctx, clinicID, userID)
+		if err == nil {
+			vmPatient.VMPetID, vmPatient.VMDomain = &vmPetID, c.Domain()
+		}
+	}
+	if vmPatient.VMPetID != nil {
+		cards, err := s.vmCards(ctx, userID, vmPatient, vmItems, since, now.Add(time.Minute))
+		switch {
+		case errors.Is(err, vetmanager.ErrNotConnected):
+		case err != nil:
+			slog.Warn("visits: vetmanager did not answer", "error", err)
+			partial = true
+		default:
+			for _, m := range cards {
+				visits = append(visits, Visit{Key: "vm:" + strconv.FormatInt(m.id, 10), Source: card.HistoryVetManager, At: m.item.At, Title: visitTitle(m.item), Note: m.item.Note})
+			}
+		}
+	}
+	sort.SliceStable(visits, func(i, j int) bool { return visits[i].At.After(visits[j].At) })
+	return visits, partial, nil
+}
+
+func visitTitle(it card.HistoryItem) string {
+	if it.Diagnosis != "" {
+		return it.Diagnosis
+	}
+	if it.Complaints != "" {
+		return it.Complaints
+	}
+	return card.Shorten(it.Note, 120)
+}
+
+// chosenHistory is the history made of exactly the appointments the doctor ticked.
+func (s *Service) chosenHistory(ctx context.Context, userID string, p store.Patient, before time.Time, keys []string) (*card.History, error) {
+	h := &card.History{}
+	if len(keys) == 0 {
+		return h, nil
+	}
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[k] = true
+	}
+	earlier, err := s.db.PatientAppointments(ctx, p.ID, before, 100)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range earlier {
+		if !want["aura:"+a.ID] {
+			continue
+		}
+		c, err := card.Decode(a.Card)
+		if err != nil {
+			slog.Warn("history: stored card is unreadable; skipped", "id", a.ID, "error", err)
+			continue
+		}
+		h.Items = append(h.Items, card.HistoryFromCard(c, a.ID, a.CreatedAt))
+	}
+	wantVM := false
+	for k := range want {
+		wantVM = wantVM || strings.HasPrefix(k, "vm:")
+	}
+	if wantVM && p.VMPetID != nil {
+		cards, err := s.vmCards(ctx, userID, p, 50, time.Time{}, before)
+		switch {
+		case errors.Is(err, vetmanager.ErrNotConnected):
+		case err != nil:
+			slog.Warn("history: vetmanager did not answer", "patient", p.ID, "error", err)
+			h.Partial = true
+		default:
+			for _, m := range cards {
+				if want["vm:"+strconv.FormatInt(m.id, 10)] {
+					h.Items = append(h.Items, m.item)
+				}
+			}
+		}
+	}
+	sort.SliceStable(h.Items, func(i, j int) bool { return h.Items[i].At.After(h.Items[j].At) })
+	h.Items = fit(h.Items, budgetRunes)
+	return h, nil
 }

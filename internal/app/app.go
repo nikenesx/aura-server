@@ -138,7 +138,9 @@ func Run() error {
 		}
 	}
 
-	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler, settings.NewHandler(db))
+	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler, settings.NewHandler(db).WithVetManager(settings.VetManager{
+		Box: box, Resolver: vmRegistry.Resolver(), AllowedSuffixes: vetmanager.NewResolver().AllowedSuffixes, Forget: vmRegistry.Forget,
+	}))
 	srv := server.New(cfg, router)
 
 	// Order matters: stop taking requests, then stop the worker and the

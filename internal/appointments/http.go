@@ -43,7 +43,7 @@ type Store interface {
 	FinishUpload(ctx context.Context, id, userID string) error
 	DeleteUploading(ctx context.Context, id, userID string) error
 	Audit(ctx context.Context, e store.Event) error
-	SetPatient(ctx context.Context, id, userID string, patientID *string, historyOff bool, snapshot, history json.RawMessage) error
+	SetPatient(ctx context.Context, id, userID string, patientID *string, historyOff bool, historyKeys []string, snapshot, history json.RawMessage) error
 	SaveCardOnly(ctx context.Context, id string, card json.RawMessage) error
 	CreateReview(ctx context.Context, n store.NewReview) (store.Review, bool, error)
 	LatestReview(ctx context.Context, appointmentID string) (store.Review, error)
@@ -55,14 +55,15 @@ type Store interface {
 // Layouter lays a card's text out by the clinic's template. Nil when the server
 // runs without an LLM: the card is then copied as it is.
 type Layouter interface {
-	Layout(ctx context.Context, template, cardText string) (string, error)
+	Layout(ctx context.Context, template, cardText, transcript string) (string, error)
 }
 
 // Patients finds the patient a recording is about and the history that goes
 // with them. Nil when the server runs without patients (tests).
 type Patients interface {
 	Resolve(ctx context.Context, clinicID, userID string, ref patients.Ref) (store.Patient, error)
-	History(ctx context.Context, userID string, p store.Patient, before time.Time) (*card.History, error)
+	History(ctx context.Context, userID string, p store.Patient, before time.Time, keys []string) (*card.History, error)
+	Visits(ctx context.Context, clinicID, userID string, p *store.Patient, vmPetID int64, now time.Time) ([]patients.Visit, bool, error)
 }
 
 type Worker interface {
@@ -195,6 +196,9 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		Patient *patientRef `json:"patient"`
 		// UseHistory false keeps the patient's earlier appointments away from the model.
 		UseHistory *bool `json:"use_history"`
+		// HistoryKeys are the earlier appointments the doctor ticked, "aura:<id>"
+		// or "vm:<id>"; [] for none, omitted for the latest ones (older apps).
+		HistoryKeys *[]string `json:"history_keys"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"filename\", \"size_bytes\"}")
@@ -260,6 +264,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		UploadID:    uploadID,
 		ContentType: contentType,
 		HistoryOff:  req.UseHistory != nil && !*req.UseHistory,
+		HistoryKeys: cleanKeys(req.HistoryKeys),
 	}
 	if patient != nil {
 		snap, err := json.Marshal(patients.Snapshot(*patient))
@@ -307,6 +312,8 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 		patientRef
 		// UseHistory omitted keeps the appointment's current choice.
 		UseHistory *bool `json:"use_history"`
+		// HistoryKeys omitted keeps the appointment's current choice.
+		HistoryKeys *[]string `json:"history_keys"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"id\"} or {\"vm_pet_id\"} of a patient, or {} for none; \"use_history\" is optional")
@@ -316,6 +323,10 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 	historyOff := a.HistoryOff
 	if req.UseHistory != nil {
 		historyOff = !*req.UseHistory
+	}
+	historyKeys := a.HistoryKeys
+	if req.HistoryKeys != nil {
+		historyKeys = cleanKeys(req.HistoryKeys)
 	}
 
 	var patient *store.Patient
@@ -349,7 +360,7 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 		}
 		if !historyOff && h.Patients != nil {
 			// A history that cannot be had does not stop the change: the card is made without it.
-			if history, err = h.Patients.History(r.Context(), user.ID, *patient, a.CreatedAt); err != nil {
+			if history, err = h.Patients.History(r.Context(), user.ID, *patient, a.CreatedAt, historyKeys); err != nil {
 				slog.Error("gather history", "id", a.ID, "error", err)
 				history = nil
 			}
@@ -360,7 +371,7 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 		historyJSON, _ = json.Marshal(history)
 	}
 
-	if err := h.db.SetPatient(r.Context(), a.ID, user.ID, patientID, historyOff, snapshot, historyJSON); err != nil {
+	if err := h.db.SetPatient(r.Context(), a.ID, user.ID, patientID, historyOff, historyKeys, snapshot, historyJSON); err != nil {
 		slog.Error("set patient", "id", a.ID, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -388,6 +399,7 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 		"patient":           orNull(snapshot),
 		"patient_id":        patientID,
 		"use_history":       !historyOff,
+		"history_keys":      historyKeys,
 		"history":           orNull(historyJSON),
 		"card_regenerating": regenerating,
 	})
@@ -890,4 +902,26 @@ func phraseCount(transcript json.RawMessage) int {
 	}
 	_ = json.Unmarshal(transcript, &t)
 	return len(t.Phrases)
+}
+
+// maxHistoryKeys bounds what a doctor can tick for one appointment.
+const maxHistoryKeys = 50
+
+var historyKeyRe = regexp.MustCompile(`^(aura:[0-9a-f-]{36}|vm:[0-9]{1,18})$`)
+
+// cleanKeys keeps the well-formed keys, once each. Omitted stays nil (the
+// doctor was never asked); [] stays empty (none).
+func cleanKeys(in *[]string) []string {
+	if in == nil {
+		return nil
+	}
+	out := []string{}
+	seen := map[string]bool{}
+	for _, k := range *in {
+		if historyKeyRe.MatchString(k) && !seen[k] && len(out) < maxHistoryKeys {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	return out
 }

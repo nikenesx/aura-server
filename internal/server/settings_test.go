@@ -16,7 +16,7 @@ type fakeLayout struct {
 	err   error
 }
 
-func (f *fakeLayout) Layout(_ context.Context, template, cardText string) (string, error) {
+func (f *fakeLayout) Layout(_ context.Context, template, cardText, _ string) (string, error) {
 	f.calls.Add(1)
 	if f.err != nil {
 		return "", f.err
