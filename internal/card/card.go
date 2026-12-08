@@ -48,7 +48,7 @@ type FieldValue struct {
 	Sources []int
 	Items   []Item
 	// Origin says where a plain field's value came from when it was not the
-	// conversation: OriginVetManager. Empty for what the model or the doctor wrote.
+	// conversation: OriginPatient. Empty for what the model or the doctor wrote.
 	Origin string
 }
 
@@ -299,6 +299,9 @@ var roleTitles = map[string]string{RoleDoctor: "врач", RoleOwner: "влад�
 func transcriptPrompt(lines []Line, roles map[string]string, patient *Patient) string {
 	var b strings.Builder
 	b.WriteString(patientPrompt(patient))
+	if patient != nil {
+		b.WriteString(historyPrompt(patient.History))
+	}
 	if len(roles) > 0 {
 		b.WriteString("Роли говорящих уже определены:")
 		for _, s := range speakers(lines) {

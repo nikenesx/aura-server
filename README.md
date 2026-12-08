@@ -172,38 +172,53 @@ python evaluate.py reference.json result.json     # WER, cpWER, DER against a ha
 
 A reference is `{"segments": [{"start", "end", "speaker", "text"}]}`. Write numbers the way GigaAM does (digits), or WER counts the difference as errors.
 
-## VetManager
+## Patients and history
 
-A clinic that works in VetManager (the veterinary information system) can connect it. A doctor then sees their own schedule in Aura, starts a recording from a booked visit, and the card's header (owner, pet, species, breed, sex, age) is filled from the clinic's record instead of the conversation. Aura only reads; it writes nothing to VetManager and keeps no copy of its data.
+A repeat visit is short: the doctor and the owner do not say again what they settled last time. So the card and the error check are made knowing what the patient's earlier appointments said. The doctor picks the patient before the recording goes up (or leaves it as "new") and can change it on the appointment screen.
 
-**What is stored:** per clinic the domain and the REST API key, sealed with AES-256-GCM under `INTEGRATIONS_KEY` (never in plain text, never in logs or the audit log); per doctor their VetManager employee id; per recording the VetManager visit and patient ids and a snapshot of the patient's header (names, species, breed, sex, birthday). Phones, addresses and balances are never read into Aura's types. The patient's medical history is shown to the doctor but never sent to the LLM; the model sees only the header.
+**Patients** are the clinic's own list (`patients`): pet name, species, breed, sex, birthday, owner. A recording started without a patient gets one from its finished card, so the next visit finds them by name; a name alone never joins two animals (the owner must match too), and a new patient is made instead.
 
-**Connecting a clinic** (on the server, with `INTEGRATIONS_KEY` set to the API's value; the clinic's admin makes the key in VetManager under Settings → Integration with services → Rest Api):
+**History** is gathered when the card is made, from two places, and kept with the appointment (`appointment_content.history`) so the doctor sees what was taken into account and the review works from the same facts:
 
-```bash
-aura-admin vetmanager connect --clinic <clinic id> --domain medvezo52   # asks for the key; checks it before saving
-aura-admin vetmanager users --clinic <clinic id>                        # VetManager employees; ? marks a guess
-aura-admin vetmanager map ivanova 7                                     # Aura account ivanova = VetManager employee 7
-aura-admin vetmanager unmap ivanova
-aura-admin vetmanager disconnect --clinic <clinic id>                   # erases the stored key
-```
+- the patient's last 3 finished appointments in Aura (complaints, diagnosis, weight, recommendations from the card as the doctor last saw it);
+- if the patient is tied to a VetManager pet and the clinic is connected, the last 5 medical cards from VetManager. A VetManager entry of a day that also has an Aura appointment is left out.
 
-`--domain` is the clinic's name in VetManager (`medvezo52` for `medvezo52.vetmanager2.ru`). The server finds the real address through VetManager's own lookup and refuses hosts outside `vetmanager.ru`, `vetmanager2.ru` and `vetmanager.cloud`. A running API notices a change from the command line within a minute.
+At most about 2,500 tokens of it go to the model, the oldest entries dropping first. If VetManager does not answer the history comes back `partial` and the card is made with what there is.
+
+**How the model uses it.** The card prompt gets it as background only: it may explain "the same course as last time", but nothing is copied into the card's fields and nothing cites it as a source. The review prompt (`review_v3`) is told not to ask again for what is already on record (weight within a month, chronic illness, allergies, vaccination, earlier treatment); the "weight not recorded" rule is silent when a weight under 30 days old is in the history. If the prompt is too long for the model, the history is dropped before the transcript. A doctor can switch it off for one appointment (`use_history: false`).
 
 **API** (all need a login):
 
 | Request | Answer |
 | --- | --- |
-| `GET /v1/vetmanager/status` | `{"connected", "linked"}`: whether the clinic is connected and this doctor is linked |
-| `GET /v1/vetmanager/schedule?date=YYYY-MM-DD` | the doctor's visits that day: time, length, status, patient, owner, and `appointment_id` if already recorded |
-| `GET /v1/vetmanager/patients?query=` | patients by pet name, owner or phone (2 to 100 characters) |
-| `GET /v1/vetmanager/patients/{id}` | one patient's header |
-| `POST /v1/appointments` with `vm_admission_id` or `vm_patient_id` | starts a recording linked to the visit or patient; the answer has `patient_linked` |
-| `PUT /v1/appointments/{id}/patient` | `{"vm_admission_id"}`, `{"vm_patient_id"}` or `{}` to unlink; an unedited card gets the header at once |
+| `GET /v1/patients?query=` | the clinic's patients by pet name or owner, the latest seen first (`id`, `name`, `species`, `breed`, `owner_name`, `visits`, `last_visit_at`), then VetManager's pets that are not in Aura yet (`vm_pet_id`, no `id`; only for a query of 2+ characters). `"vetmanager":"unavailable"` when VetManager did not answer. No query lists the latest patients |
+| `POST /v1/appointments` with `"patient": {"id"}` or `{"vm_pet_id"}`, and optional `"use_history"` | starts a recording of that patient; `null` or no patient is "new". The answer has `patient_linked` when a patient was named |
+| `PUT /v1/appointments/{id}/patient` | `{"id"}`, `{"vm_pet_id"}` or `{}` for none, plus optional `"use_history"` (omitted keeps the choice). Gathers the history again; an unedited card is made again if the patient or the history changed (`card_regenerating`), an edited one is left alone |
+| `GET /v1/appointments/{id}` | `patient_id`, `patient` (header), `use_history`, `history` (`items` newest first, `partial`) |
 
-If VetManager does not answer when a recording starts, the recording goes ahead unlinked (`patient_linked: false`) and can be linked later. Fields of the card filled from VetManager carry `"origin": "vetmanager"` and no `sources`; editing one makes it the doctor's own. Reading a patient's record and searching are written to the audit log (never the search words).
+A VetManager pet becomes the clinic's patient the first time it is picked. If VetManager does not answer when a recording starts, the recording goes ahead with no patient (`patient_linked: false`); choosing a pet only VetManager knows answers `503 vetmanager_unavailable`. An unknown patient answers `404 patient_not_found`. Fields of the card filled from the patient's record carry `"origin": "patient"` (older cards: `"vetmanager"`) and no `sources`; editing one makes it the doctor's own. Searching is written to the audit log with the number of results, never the words.
 
-`go run ./cmd/vmcheck` (with `VM_DOMAIN`, `VM_API_KEY`) probes a clinic's VetManager and prints the shape of its answers, never the values.
+### Connecting VetManager (optional)
+
+Without it Aura works from its own appointments alone. A clinic that works in VetManager (the veterinary information system) can connect it for the older history and the patient search. Aura only reads; it writes nothing to VetManager and keeps no copy of its data except the patient's header once picked. Phones, addresses and balances are never read into Aura's types.
+
+Per clinic the domain and the REST API key are stored, sealed with AES-256-GCM under `INTEGRATIONS_KEY` (never in plain text, never in logs or the audit log). On the server, with `INTEGRATIONS_KEY` set to the API's value (the clinic's admin makes the key in VetManager under Settings → Integration with services → Rest Api):
+
+```bash
+aura-admin vetmanager connect --clinic <clinic id> --domain medvezo52   # asks for the key; checks it before saving
+aura-admin vetmanager disconnect --clinic <clinic id>                   # erases the stored key
+```
+
+**A doctor's own account.** Doctors of one clinic may work in different VetManager accounts. `--user <login>` instead of `--clinic` connects (or disconnects) one doctor's own account; it wins over the clinic's for that doctor, and the others keep the clinic's. Pet ids repeat between VetManager accounts, so a patient is known by the account (`patients.vm_domain`) and the pet's id in it; a doctor never gets history from a pet of someone else's account.
+
+```bash
+aura-admin vetmanager connect --user ivanova --domain other-clinic
+aura-admin vetmanager disconnect --user ivanova
+```
+
+`--domain` is the clinic's name in VetManager (`medvezo52` for `medvezo52.vetmanager2.ru`). The server finds the real address through VetManager's own lookup and refuses hosts outside `vetmanager.ru`, `vetmanager2.ru` and `vetmanager.cloud`. A running API notices a change from the command line within a minute.
+
+`go run ./cmd/vmcheck` (with `VM_DOMAIN`, `VM_API_KEY`) probes a clinic's VetManager and prints the shape of its answers, never the values. **Run it on a clinic that has medical cards before relying on the VetManager part of the history:** the field names of `MedicalCards` (`date_create`, `diagnos_text`, `diagnos`, `description`, `recomendation`, `weight`) were taken from VetManager's documentation, not yet checked against real records, and the reader (`Client.MedicalCards`) skips what it cannot make sense of.
 
 ## Recordings in S3
 

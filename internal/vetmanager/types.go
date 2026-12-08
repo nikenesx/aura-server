@@ -41,19 +41,15 @@ type Pet struct {
 	OwnerName string
 }
 
-// Admission is a scheduled visit.
-type Admission struct {
-	ID          int64
-	At          time.Time
-	Length      time.Duration
-	Status      string
-	TypeID      int64
-	Description string
-	UserID      int64 // the doctor
-	PatientID   int64
-	ClientID    int64
-	Pet         Pet
-	OwnerName   string
+// MedicalCard is one entry of a patient's medical history in VetManager.
+// Text fields are plain text (VetManager keeps HTML).
+type MedicalCard struct {
+	ID              int64
+	At              time.Time
+	Diagnosis       string
+	Recommendations string
+	Description     string
+	WeightKg        float64 // 0 when unknown
 }
 
 // SearchResult is an owner found by a search, with their pets.
@@ -159,37 +155,50 @@ func (p rawPet) pet(loc *time.Location) Pet {
 	return out
 }
 
-type rawAdmission struct {
-	ID          flexInt    `json:"id"`
-	Date        string     `json:"admission_date"`
-	Length      string     `json:"admission_length"`
-	Description string     `json:"description"`
-	Status      string     `json:"status"`
-	TypeID      flexInt    `json:"type_id"`
-	UserID      flexInt    `json:"user_id"`
-	PatientID   flexInt    `json:"patient_id"`
-	ClientID    flexInt    `json:"client_id"`
-	Pet         *rawPet    `json:"pet"`
-	Client      *rawClient `json:"client"`
+// flexString reads a JSON string, or a number or boolean as its text; null is empty.
+type flexString string
+
+func (f *flexString) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return nil
+	}
+	switch x := v.(type) {
+	case string:
+		*f = flexString(x)
+	case float64, bool:
+		*f = flexString(strings.TrimSpace(string(b)))
+	default:
+		*f = ""
+	}
+	return nil
 }
 
-func (a rawAdmission) admission(loc *time.Location) Admission {
-	out := Admission{
-		ID: int64(a.ID), Length: parseClock(a.Length), Status: a.Status, TypeID: int64(a.TypeID),
-		Description: a.Description, UserID: int64(a.UserID), PatientID: int64(a.PatientID),
-		ClientID: int64(a.ClientID), OwnerName: a.Client.name(),
+type rawMedicalCard struct {
+	ID            flexInt    `json:"id"`
+	DateCreate    flexString `json:"date_create"`
+	Description   flexString `json:"description"`
+	Diagnos       flexString `json:"diagnos"`
+	DiagnosText   flexString `json:"diagnos_text"`
+	Recomendation flexString `json:"recomendation"`
+	Weight        flexFloat  `json:"weight"`
+}
+
+func (m rawMedicalCard) medicalCard(loc *time.Location) MedicalCard {
+	out := MedicalCard{
+		ID:              int64(m.ID),
+		Description:     CleanText(string(m.Description)),
+		Recommendations: CleanText(string(m.Recomendation)),
+		Diagnosis:       CleanText(string(m.DiagnosText)),
+		WeightKg:        float64(m.Weight),
 	}
-	if t, err := time.ParseInLocation(timeLayout, a.Date, loc); err == nil {
+	if out.Diagnosis == "" {
+		out.Diagnosis = CleanText(string(m.Diagnos))
+	}
+	if t, err := time.ParseInLocation(timeLayout, string(m.DateCreate), loc); err == nil {
 		out.At = t
-	}
-	if a.Pet != nil {
-		out.Pet = a.Pet.pet(loc)
-		if out.Pet.ID == 0 {
-			out.Pet.ID = out.PatientID
-		}
-		if out.Pet.OwnerName == "" {
-			out.Pet.OwnerName = out.OwnerName
-		}
+	} else if d := parseDate(string(m.DateCreate), loc); d != nil {
+		out.At = *d
 	}
 	return out
 }

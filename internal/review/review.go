@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/llm"
@@ -24,7 +25,8 @@ type Input struct {
 	Roles map[string]string
 	// Card is the card as the doctor has it now, edits included.
 	Card *card.Card
-	// Patient is the clinic record's header: the model gets nothing else of it.
+	// Patient is the clinic record's header and, in its History, the earlier
+	// appointments: the model gets nothing else of the record.
 	Patient *card.Patient
 }
 
@@ -67,7 +69,14 @@ func (g *Generator) ModelName() string { return g.modelName }
 // decides how long to wait for the model. onProgress, when set, gets 0..1.
 func (g *Generator) Make(ctx context.Context, in Input, rules []Item, onProgress func(float64)) (Output, error) {
 	mode := ModeFull
+	var notes []string
 	msgs := messages(in, len(in.Lines) > 0)
+	if len(in.Lines) > 0 && estimateTokens(msgs) > g.maxPromptTokens && in.Patient != nil && !in.Patient.History.Empty() {
+		// The history goes first: it is background, the transcript is the visit.
+		in = in.withoutHistory()
+		notes = append(notes, "Прошлые приёмы не вошли в запрос к ИИ: он их не учитывал.")
+		msgs = messages(in, true)
+	}
 	if len(in.Lines) == 0 {
 		mode = ModeCardOnly
 	} else if estimateTokens(msgs) > g.maxPromptTokens {
@@ -95,12 +104,23 @@ func (g *Generator) Make(ctx context.Context, in Input, rules []Item, onProgress
 	out := Output{Mode: mode}
 	if mode == ModeCardOnly {
 		lines = nil
-		out.Note = "Расшифровка не вошла в запрос к ИИ: проверена только карта."
+		notes = append(notes, "Расшифровка не вошла в запрос к ИИ: проверена только карта.")
 	}
+	out.Note = strings.Join(notes, " ")
 	items, dropped := newGuard(lines, in.Card, rules).assemble(r)
 	out.Items, out.Dropped = items, dropped
 	slog.Info("review made", "mode", mode, "items", len(items), "rules", len(rules), "dropped", dropped)
 	return out, nil
+}
+
+// withoutHistory is the input with the patient's earlier appointments left out.
+func (in Input) withoutHistory() Input {
+	if in.Patient != nil {
+		p := *in.Patient
+		p.History = nil
+		in.Patient = &p
+	}
+	return in
 }
 
 // RulesOnly is the review when the model cannot be used: the rules' findings

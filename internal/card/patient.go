@@ -6,18 +6,21 @@ import (
 	"time"
 )
 
-// OriginVetManager marks a card field filled from the clinic's VetManager
-// record, not from the conversation. Such a field has no phrase sources.
-const OriginVetManager = "vetmanager"
+// OriginPatient marks a card field filled from the patient's record, not from
+// the conversation. Such a field has no phrase sources. Cards made before
+// patients were Aura's own say "vetmanager" instead.
+const OriginPatient = "patient"
 
-// Patient is the header of a patient as VetManager has it. It is stored with
-// the appointment as a snapshot, so the card keeps saying what the record said
-// at the time of the visit, and it is the only part of the record the model sees.
+// Patient is the header of a patient: what the clinic's record says about the
+// animal. It is stored with the appointment as a snapshot, so the card keeps
+// saying what the record said at the time of the visit. Together with the
+// History it is all the model sees of the record.
 type Patient struct {
-	VMPatientID int64  `json:"vm_patient_id"`
-	Name        string `json:"name,omitempty"`
-	Species     string `json:"species,omitempty"`
-	Breed       string `json:"breed,omitempty"`
+	// ID is the Aura patient.
+	ID      string `json:"patient_id,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Species string `json:"species,omitempty"`
+	Breed   string `json:"breed,omitempty"`
 	// Sex is VetManager's own value: "male", "female".
 	Sex       string `json:"sex,omitempty"`
 	OwnerName string `json:"owner_name,omitempty"`
@@ -25,6 +28,10 @@ type Patient struct {
 	Birthday string `json:"birthday,omitempty"`
 	// At is the moment of the visit, for working out the age. Not stored.
 	At time.Time `json:"-"`
+	// History is the patient's earlier appointments the model may use as
+	// background. It is kept apart (the appointment's history column), not in
+	// the snapshot.
+	History *History `json:"-"`
 }
 
 // ApplyPatient writes the patient's header over the card's header fields:
@@ -54,7 +61,7 @@ func ApplyPatient(c *Card, p *Patient) {
 		for fi := range c.Sections[si].Fields {
 			f := &c.Sections[si].Fields[fi]
 			if v := strings.TrimSpace(values[f.Key]); v != "" && !f.List {
-				f.Value, f.Sources, f.Origin = &v, nil, OriginVetManager
+				f.Value, f.Sources, f.Origin = &v, nil, OriginPatient
 			}
 		}
 	}
@@ -118,14 +125,17 @@ func yearsWord(n int) string {
 func PatientHeader(p *Patient) string { return patientPrompt(p) }
 
 // patientPrompt tells the model what the clinic's record says, so it can
-// recognise the pet's name and the owner's in the transcript. It carries only
-// the header: the medical history stays out of the model's reach.
+// recognise the pet's name and the owner's in the transcript. It carries the
+// header only; the earlier appointments are a separate block (HistoryPrompt).
 func patientPrompt(p *Patient) string {
 	if p == nil {
 		return ""
 	}
+	if strings.TrimSpace(p.Name+p.Species+p.Breed+p.OwnerName) == "" {
+		return ""
+	}
 	var b strings.Builder
-	b.WriteString("Данные пациента из медицинской информационной системы клиники (это не часть разговора; не ссылайся на них в sources, они нужны, чтобы правильно понять кличку и имена в расшифровке):")
+	b.WriteString("Данные пациента из карточки клиники (это не часть разговора; не ссылайся на них в sources, они нужны, чтобы правильно понять кличку и имена в расшифровке):")
 	for _, kv := range [][2]string{
 		{"кличка", p.Name}, {"вид", p.Species}, {"порода", p.Breed}, {"владелец", p.OwnerName},
 	} {

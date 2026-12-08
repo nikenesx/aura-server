@@ -372,14 +372,17 @@ func TestScale(t *testing.T) {
 	}
 }
 
-func TestCardIsMadeWithTheLinkedPatient(t *testing.T) {
+func TestCardIsMadeWithTheChosenPatient(t *testing.T) {
 	e := newEnv(t)
 	id := store.NewID()
-	pet := int64(55)
-	err := e.db.CreateAppointment(context.Background(), store.Appointment{
+	patient, err := e.db.CreatePatient(context.Background(), store.Patient{ClinicID: e.clinicID, Name: "Муся"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.db.CreateAppointment(context.Background(), store.Appointment{
 		ID: id, ClinicID: e.clinicID, UserID: e.user.ID, CreatedAt: time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC),
-		Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9, VMPatientID: &pet,
-		Patient: json.RawMessage(`{"vm_patient_id":55,"name":"Муся","owner_name":"Иванова Анна","birthday":"2020-05-01"}`),
+		Filename: id + ".wav", AudioKey: id + ".wav", AudioBytes: 9, PatientID: &patient.ID,
+		Patient: json.RawMessage(`{"patient_id":"` + patient.ID + `","name":"Муся","owner_name":"Иванова Анна","birthday":"2020-05-01"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -395,7 +398,7 @@ func TestCardIsMadeWithTheLinkedPatient(t *testing.T) {
 	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
 
 	p, _ := cards.patient.Load().(*card.Patient)
-	if p == nil || p.Name != "Муся" || p.VMPatientID != 55 || p.Birthday != "2020-05-01" {
+	if p == nil || p.Name != "Муся" || p.ID != patient.ID || p.Birthday != "2020-05-01" {
 		t.Fatalf("the generator got %+v", p)
 	}
 	if !p.At.Equal(time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)) {

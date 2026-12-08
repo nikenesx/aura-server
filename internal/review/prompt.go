@@ -26,6 +26,21 @@ const systemPrompt = `Ты — опытный ветеринарный врач,
 
 severity: info — просто подсказка; warning — стоит проверить до того, как закрыть карту. Для вопросов и диагнозов всегда info; warning только для назначений, где есть реальное сомнение.`
 
+// historyPrompt tells the model what the patient's earlier appointments say.
+// It is there so the model does not ask the doctor again for what is already on
+// record: at a repeat visit much goes unsaid because both sides know it.
+func historyPrompt(h *card.History) string {
+	if h.Empty() {
+		return ""
+	}
+	return "Прошлые приёмы этого пациента (справка, это не часть сегодняшнего разговора). " +
+		"На повторном приёме врач и владелец не повторяют то, что выяснили раньше. " +
+		"Не предлагай спросить, измерить или записать то, что уже известно из этих приёмов и не могло измениться " +
+		"(вес за последний месяц, хронические болезни, аллергии, вакцинация, обработки, прошлое лечение). " +
+		"Не ссылайся на эти приёмы в sources: sources — только фразы расшифровки.\n" +
+		card.HistoryLines(h) + "\n"
+}
+
 // speakerTitles is how the review prompt names who speaks.
 var speakerTitles = map[string]string{card.RoleDoctor: "врач", card.RoleOwner: "владелец", card.RoleOther: "другой участник"}
 
@@ -33,6 +48,9 @@ var speakerTitles = map[string]string{card.RoleDoctor: "врач", card.RoleOwne
 func messages(in Input, withTranscript bool) []llm.Message {
 	var b strings.Builder
 	b.WriteString(card.PatientHeader(in.Patient))
+	if in.Patient != nil {
+		b.WriteString(historyPrompt(in.Patient.History))
+	}
 
 	b.WriteString("Карта приёма, как она записана сейчас:\n")
 	if in.Card != nil {

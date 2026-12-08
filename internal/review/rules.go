@@ -3,13 +3,23 @@ package review
 import (
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/nikenesx/aura-server/internal/card"
 )
 
 // Rules are the checks that need no judgement. They run even when the LLM is
 // off, and what they find is certain: the card says so.
-func Rules(c *card.Card) []Item {
+func Rules(c *card.Card) []Item { return RulesWithHistory(c, nil, time.Time{}) }
+
+// weightFreshness is how long a weight written at an earlier appointment still
+// stands in for one not taken today.
+const weightFreshness = 30 * 24 * time.Hour
+
+// RulesWithHistory is Rules for a patient with earlier appointments: a weight
+// recorded there lately is known, so the doctor is not told it is missing. at
+// is the day of this appointment.
+func RulesWithHistory(c *card.Card, h *card.History, at time.Time) []Item {
 	if c == nil {
 		return nil
 	}
@@ -18,7 +28,7 @@ func Rules(c *card.Card) []Item {
 
 	// What a card should say about the patient: the model never guesses these,
 	// so an empty field means nobody said it (or nobody wrote it down).
-	if !filled(c, "weight") {
+	if !filled(c, "weight") && h.RecentWeight(at, weightFreshness) == "" {
 		it := Item{
 			Category: CategoryMissedQuestion, Severity: SeverityInfo, Origin: OriginRule, CardField: "weight",
 			Title:  "Не записан вес животного",

@@ -98,11 +98,21 @@ type ReviewMaker interface {
 	Make(ctx context.Context, in review.Input, rules []review.Item, onProgress func(float64)) (review.Output, error)
 }
 
+// Patients is what the card stage needs to know about the patient of an appointment.
+type Patients interface {
+	// HistoryForCard gathers the patient's earlier appointments and keeps them
+	// with the appointment; nil when there is none to use.
+	HistoryForCard(ctx context.Context, a store.Appointment) (*card.History, error)
+	// Adopt makes the patient a finished card describes the appointment's own.
+	Adopt(ctx context.Context, a store.Appointment, cardJSON json.RawMessage) (store.Patient, error)
+}
+
 type Worker struct {
-	db     Appointments
-	audio  Recordings
-	runner Runner
-	cards  CardMaker
+	db       Appointments
+	audio    Recordings
+	runner   Runner
+	cards    CardMaker
+	patients Patients
 
 	reviews  Reviews
 	reviewer ReviewMaker
@@ -171,6 +181,12 @@ func (w *Worker) SetAudioURLTTL(d time.Duration) {
 // it before Start; without it the card error says cards are disabled.
 func (w *Worker) EnableCards(maker CardMaker) {
 	w.cards = maker
+}
+
+// EnablePatients lets the card stage use the patient's history and register
+// new patients. Call it before Start; without it cards go without either.
+func (w *Worker) EnablePatients(p Patients) {
+	w.patients = p
 }
 
 func (w *Worker) CardsEnabled() bool {
@@ -486,6 +502,25 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 	}
 
 	patient := patientSnapshot(a)
+	if w.patients != nil && a.PatientID != nil {
+		// Gathered now, not when the recording started: an appointment made in
+		// between, or a patient the doctor changed, is part of it.
+		switch h, err := w.patients.HistoryForCard(ctx, a); {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil:
+			slog.Warn("card goes without fresh history", "id", a.ID, "error", err)
+		case !h.Empty():
+			if patient == nil {
+				patient = &card.Patient{At: a.CreatedAt}
+			}
+			patient.History = h
+		default:
+			if patient != nil {
+				patient.History = nil
+			}
+		}
+	}
 
 	started := time.Now()
 	c, err := w.cards.Make(ctx, lines, roles, patient, w.cardProgress(ctx, a.ID))
@@ -510,24 +545,46 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 	if err := w.db.FinishCard(ctx, a.ID, raw); err != nil {
 		return err
 	}
+	if w.patients != nil && a.PatientID == nil {
+		// "A new patient": the card now says who it is, so the next visit can find them.
+		switch _, err := w.patients.Adopt(ctx, a, raw); {
+		case err == nil, errors.Is(err, store.ErrNotFound):
+		default:
+			slog.Warn("could not register the patient from the card", "id", a.ID, "error", err)
+		}
+	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
 	return nil
 }
 
-// patientSnapshot reads the patient header saved with the appointment. A
-// snapshot that cannot be read is skipped: the card or the review is still worth
-// making, the header just comes from the conversation.
+// patientSnapshot reads the patient header saved with the appointment, with the
+// history it was last made with unless the doctor switched it off. A snapshot
+// that cannot be read is skipped: the card or the review is still worth making,
+// the header just comes from the conversation.
 func patientSnapshot(a store.Appointment) *card.Patient {
-	if len(a.Patient) == 0 {
-		return nil
+	var p *card.Patient
+	if len(a.Patient) > 0 {
+		p = &card.Patient{}
+		if err := json.Unmarshal(a.Patient, p); err != nil {
+			slog.Warn("unreadable patient snapshot; going without it", "id", a.ID, "error", err)
+			p = nil
+		}
 	}
-	var p card.Patient
-	if err := json.Unmarshal(a.Patient, &p); err != nil {
-		slog.Warn("unreadable patient snapshot; going without it", "id", a.ID, "error", err)
-		return nil
+	if !a.HistoryOff && len(a.History) > 0 {
+		var h card.History
+		if err := json.Unmarshal(a.History, &h); err != nil {
+			slog.Warn("unreadable patient history; going without it", "id", a.ID, "error", err)
+		} else if !h.Empty() {
+			if p == nil {
+				p = &card.Patient{}
+			}
+			p.History = &h
+		}
 	}
-	p.At = a.CreatedAt
-	return &p
+	if p != nil {
+		p.At = a.CreatedAt
+	}
+	return p
 }
 
 // labelSpeakers stores who is the doctor and who the owner. On failure the
@@ -636,7 +693,11 @@ func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
 	// What the review looks at, not what was asked for: the doctor may have
 	// edited the card since the button was pressed.
 	hash := review.CardHash(a.Card)
-	rules := review.Rules(c)
+	var history *card.History
+	if in.Patient != nil {
+		history = in.Patient.History
+	}
+	rules := review.RulesWithHistory(c, history, a.CreatedAt)
 
 	started := time.Now()
 	out, err := w.reviewer.Make(ctx, in, rules, w.reviewProgress(ctx, r.ID))

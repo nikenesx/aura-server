@@ -89,12 +89,12 @@ func TestApplyPatientOverwritesHeaderOnly(t *testing.T) {
 		}
 	}
 	ApplyPatient(c, &Patient{
-		VMPatientID: 55, Name: "Муся", Species: "Кошка", Sex: "female", OwnerName: "Иванова Анна Петровна",
+		Name: "Муся", Species: "Кошка", Sex: "female", OwnerName: "Иванова Анна Петровна",
 		Birthday: "2020-05-01", At: day("2026-12-06"),
 	})
 
 	name := fieldOf(c, "pet_name")
-	if *name.Value != "Муся" || name.Origin != OriginVetManager || len(name.Sources) != 0 {
+	if *name.Value != "Муся" || name.Origin != OriginPatient || len(name.Sources) != 0 {
 		t.Fatalf("pet_name: %+v", name)
 	}
 	if v := fieldOf(c, "age"); v.Value == nil || *v.Value != "6 лет" {
@@ -137,20 +137,20 @@ func TestOriginSurvivesStorageAndEditsClearIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"origin":"vetmanager"`) {
+	if !strings.Contains(string(raw), `"origin":"patient"`) {
 		t.Fatalf("origin missing: %s", raw)
 	}
 	back, err := Decode(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fieldOf(back, "pet_name").Origin != OriginVetManager {
+	if fieldOf(back, "pet_name").Origin != OriginPatient {
 		t.Fatal("Decode lost the origin")
 	}
 
 	// The doctor saves the card untouched: the origin stays.
 	same, ok := ApplyEdit(back, editOf("pet_name", "Муся"), 10)
-	if !ok || fieldOf(same, "pet_name").Origin != OriginVetManager {
+	if !ok || fieldOf(same, "pet_name").Origin != OriginPatient {
 		t.Fatalf("an unchanged value keeps its origin: %+v", fieldOf(same, "pet_name"))
 	}
 	// The doctor changes the value: it is theirs now.

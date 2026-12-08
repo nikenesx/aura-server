@@ -1,0 +1,13 @@
+{
+  "success": true,
+  "message": "Records Retrieved Successfully",
+  "data": {
+    "totalCount": 4,
+    "medicalcards": [
+      {"id": 301, "date_create": "2026-09-02 12:00:00", "description": "<p>Вакцинация</p>", "diagnos": 42, "diagnos_text": null, "recomendation": null, "weight": "4.0000000000"},
+      {"id": 302, "date_create": "2026-11-20 10:15:00", "description": "<p>Рвота второй день</p>", "diagnos": "<p>старое</p>", "diagnos_text": "<p>Гастрит</p>", "recomendation": "<p>Диета</p><p>Омепразол 5 мг 2 раза в день</p>", "weight": "4.2"},
+      {"id": 303, "date_create": "0000-00-00 00:00:00", "description": "без даты"},
+      {"id": 304, "date_create": "2025-01-10 09:00:00", "description": "старая запись"}
+    ]
+  }
+}

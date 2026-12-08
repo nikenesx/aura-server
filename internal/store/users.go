@@ -44,8 +44,6 @@ type User struct {
 	LockedUntil  *time.Time
 	LastLoginAt  *time.Time
 	CreatedAt    time.Time
-	// VMUserID is the doctor's id in the clinic's VetManager; nil when not linked.
-	VMUserID *int64
 }
 
 // Locked reports whether the account is locked at the given moment.
@@ -64,12 +62,12 @@ type Session struct {
 }
 
 const userColumns = `u.id, u.clinic_id, c.name, u.username::text, u.password_hash, u.display_name, COALESCE(u.email::text, ''),
-	u.role, u.is_active, u.failed_logins, u.locked_until, u.last_login_at, u.created_at, u.vm_user_id`
+	u.role, u.is_active, u.failed_logins, u.locked_until, u.last_login_at, u.created_at`
 
 func scanUser(row pgx.Row) (User, error) {
 	var u User
 	err := row.Scan(&u.ID, &u.ClinicID, &u.ClinicName, &u.Username, &u.PasswordHash, &u.DisplayName, &u.Email,
-		&u.Role, &u.IsActive, &u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt, &u.VMUserID)
+		&u.Role, &u.IsActive, &u.FailedLogins, &u.LockedUntil, &u.LastLoginAt, &u.CreatedAt)
 	if err != nil {
 		return User{}, mapErr(err)
 	}

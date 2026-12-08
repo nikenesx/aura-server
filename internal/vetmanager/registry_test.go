@@ -57,6 +57,15 @@ type fakeIntegrations struct {
 	in    store.Integration
 	err   error
 	calls int
+	// user is a doctor's own connection; users without one get ErrNotFound.
+	user store.Integration
+}
+
+func (f *fakeIntegrations) UserIntegration(ctx context.Context, userID string) (store.Integration, error) {
+	if f.user.UserID == "" || f.user.UserID != userID {
+		return store.Integration{}, store.ErrNotFound
+	}
+	return f.user, nil
 }
 
 func (f *fakeIntegrations) Integration(ctx context.Context, clinicID string) (store.Integration, error) {
@@ -70,26 +79,58 @@ func TestRegistry(t *testing.T) {
 
 	db := &fakeIntegrations{err: store.ErrNotFound}
 	reg := NewRegistry(db, box)
-	if _, err := reg.For(context.Background(), "c1"); !errors.Is(err, ErrNotConnected) {
+	if _, err := reg.For(context.Background(), "c1", ""); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("no integration: %v", err)
 	}
-	if _, err := reg.For(context.Background(), "c1"); !errors.Is(err, ErrNotConnected) || db.calls != 1 {
+	if _, err := reg.For(context.Background(), "c1", ""); !errors.Is(err, ErrNotConnected) || db.calls != 1 {
 		t.Fatalf("the answer is remembered for a minute (db calls %d): %v", db.calls, err)
 	}
 
 	db = &fakeIntegrations{in: store.Integration{ClinicID: "c2", Kind: store.KindVetManager, Domain: "clinic", APIKeyEnc: sealed, Enabled: false}}
-	if _, err := NewRegistry(db, box).For(context.Background(), "c2"); !errors.Is(err, ErrNotConnected) {
+	if _, err := NewRegistry(db, box).For(context.Background(), "c2", ""); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("disabled: %v", err)
 	}
 
 	db = &fakeIntegrations{in: store.Integration{ClinicID: "c3", Kind: store.KindVetManager, Domain: "clinic", APIKeyEnc: sealed, Enabled: true}}
-	if _, err := NewRegistry(db, nil).For(context.Background(), "c3"); !errors.Is(err, ErrNotConnected) {
+	if _, err := NewRegistry(db, nil).For(context.Background(), "c3", ""); !errors.Is(err, ErrNotConnected) {
 		t.Fatalf("no INTEGRATIONS_KEY: %v", err)
 	}
 
 	other, _ := secretbox.New(append([]byte{1}, make([]byte, 31)...))
-	_, err := NewRegistry(db, other).For(context.Background(), "c3")
+	_, err := NewRegistry(db, other).For(context.Background(), "c3", "")
 	if err == nil || errors.Is(err, ErrNotConnected) {
 		t.Fatalf("a key that cannot be decrypted is an error, not 'not connected': %v", err)
 	}
+}
+
+func TestRegistryPrefersTheDoctorsOwnAccount(t *testing.T) {
+	box, _ := secretbox.New(make([]byte, 32))
+	sealed, _ := box.Seal([]byte("good-key"))
+	clinic := store.Integration{ClinicID: "c1", Kind: store.KindVetManager, Domain: "clinicwide", APIKeyEnc: sealed, Enabled: true}
+	own := store.Integration{UserID: "u1", Kind: store.KindVetManager, Domain: "mine", APIKeyEnc: sealed, Enabled: true}
+	db := &fakeIntegrations{in: clinic, user: own}
+	reg := NewRegistry(db, box)
+	reg.SetResolver(fixedResolver{})
+
+	mine, err := reg.For(context.Background(), "c1", "u1")
+	if err != nil || mine.Domain() != "mine" {
+		t.Fatalf("own account: %v %v", mine, err)
+	}
+	// Another doctor of the same clinic gets the clinic's.
+	other, err := reg.For(context.Background(), "c1", "u2")
+	if err != nil || other.Domain() != "clinicwide" {
+		t.Fatalf("clinic account: %v %v", other, err)
+	}
+	// A doctor whose own connection is switched off falls back to the clinic's.
+	db.user.Enabled = false
+	off, err := NewRegistry(db, box).withResolver(fixedResolver{}).For(context.Background(), "c1", "u1")
+	if err != nil || off.Domain() != "clinicwide" {
+		t.Fatalf("switched off: %v %v", off, err)
+	}
+}
+
+type fixedResolver struct{}
+
+func (fixedResolver) Resolve(ctx context.Context, domain string) (string, error) {
+	return "https://" + domain + ".vetmanager2.ru", nil
 }

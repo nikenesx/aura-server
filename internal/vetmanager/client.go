@@ -1,6 +1,6 @@
-// Package vetmanager reads a clinic's data from VetManager's REST API: the
-// doctor's schedule, patients and their history. Aura only reads and keeps no
-// copy: answers live in a short in-memory cache.
+// Package vetmanager reads a clinic's data from VetManager's REST API: a
+// patient's record and medical history. Aura only reads and keeps no copy:
+// answers live in a short in-memory cache.
 package vetmanager
 
 import (
@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,6 @@ var (
 var pageSize = 100
 
 const (
-	scheduleTTL  = time.Minute
 	patientTTL   = 5 * time.Minute
 	referenceTTL = time.Hour
 )
@@ -46,16 +46,19 @@ type Config struct {
 	// Cache is shared between clients; Scope keeps clinics apart in it.
 	Cache *Cache
 	Scope string
+	// Domain names the VetManager account, like "medvezo52".
+	Domain string
 }
 
 type Client struct {
-	base  string
-	key   string
-	tz    string
-	loc   *time.Location
-	hc    *http.Client
-	cache *Cache
-	scope string
+	base   string
+	key    string
+	tz     string
+	loc    *time.Location
+	hc     *http.Client
+	cache  *Cache
+	scope  string
+	domain string
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -73,9 +76,12 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		base: strings.TrimRight(cfg.BaseURL, "/"), key: cfg.APIKey, tz: tz, loc: loc, hc: hc,
-		cache: cfg.Cache, scope: cfg.Scope,
+		cache: cfg.Cache, scope: cfg.Scope, domain: cfg.Domain,
 	}, nil
 }
+
+// Domain names the VetManager account the client works in; empty when unknown.
+func (c *Client) Domain() string { return c.domain }
 
 // Location is the clinic's time zone: times in VetManager have no zone of their own.
 func (c *Client) Location() *time.Location { return c.loc }
@@ -246,42 +252,42 @@ func (c *Client) Users(ctx context.Context) ([]User, error) {
 	})
 }
 
-// Admissions returns the doctor's visits that start in [from, to), earliest
-// first, without the deleted ones.
-func (c *Client) Admissions(ctx context.Context, vmUserID int64, from, to time.Time) ([]Admission, error) {
-	key := fmt.Sprintf("admissions|%d|%d|%d", vmUserID, from.Unix(), to.Unix())
-	return cached(c, key, scheduleTTL, func() ([]Admission, error) {
+// MedicalCards returns the patient's medical history, the latest entry first,
+// at most limit entries. Entries with no date are dropped: they cannot be put
+// in order. The answer is read leniently, since the entity's field names have
+// only been checked against clinics that keep few records (see cmd/vmcheck).
+func (c *Client) MedicalCards(ctx context.Context, petID int64, limit int) ([]MedicalCard, error) {
+	key := fmt.Sprintf("medcards|%d|%d", petID, limit)
+	return cached(c, key, patientTTL, func() ([]MedicalCard, error) {
 		q := url.Values{
-			"filter": {filterParam(
-				cond{"user_id", vmUserID, "="},
-				cond{"admission_date", from.In(c.loc).Format(timeLayout), ">="},
-				cond{"admission_date", to.In(c.loc).Format(timeLayout), "<"},
-			)},
-			"sort": {sortParam("admission_date", "ASC")},
+			"filter": {filterParam(cond{"patient_id", petID, "="})},
+			"sort":   {sortParam("date_create", "DESC")},
+			"limit":  {strconv.Itoa(limit)},
 		}
-		raw, err := list[rawAdmission](ctx, c, "/rest/api/admission", "admission", q, 500)
+		data, err := c.call(ctx, "/rest/api/MedicalCards", q)
 		if err != nil {
 			return nil, err
 		}
-		out := make([]Admission, 0, len(raw))
-		for _, a := range raw {
-			if a.Status == "deleted" {
-				continue
+		var raw []rawMedicalCard
+		for name, v := range data {
+			// The list sits under the entity's name, in whatever case VetManager spells it.
+			if strings.EqualFold(name, "medicalcards") {
+				if err := json.Unmarshal(v, &raw); err != nil {
+					return nil, fmt.Errorf("vetmanager: unexpected medical cards: %w", err)
+				}
 			}
-			out = append(out, a.admission(c.loc))
+		}
+		out := make([]MedicalCard, 0, len(raw))
+		for _, r := range raw {
+			if m := r.medicalCard(c.loc); !m.At.IsZero() {
+				out = append(out, m)
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+		if len(out) > limit {
+			out = out[:limit]
 		}
 		return out, nil
-	})
-}
-
-// Admission returns one visit.
-func (c *Client) Admission(ctx context.Context, id int64) (Admission, error) {
-	return cached(c, fmt.Sprintf("admission|%d", id), scheduleTTL, func() (Admission, error) {
-		raw, err := one[rawAdmission](ctx, c, "/rest/api/admission/"+strconv.FormatInt(id, 10), "admission")
-		if err != nil {
-			return Admission{}, err
-		}
-		return raw.admission(c.loc), nil
 	})
 }
 

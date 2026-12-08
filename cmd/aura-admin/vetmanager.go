@@ -9,9 +9,7 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"golang.org/x/term"
 
@@ -39,28 +37,20 @@ func (c *cli) secrets() (*secretbox.Box, error) {
 	return secretbox.New(key)
 }
 
-func (c *cli) registry() (*vetmanager.Registry, error) {
-	box, err := c.secrets()
-	if err != nil {
-		return nil, err
-	}
-	reg := vetmanager.NewRegistry(c.db, box)
-	reg.SetResolver(hostResolver)
-	return reg, nil
-}
-
-// vetmanagerConnect checks a clinic's API key against VetManager and stores it, encrypted.
+// vetmanagerConnect checks an API key against VetManager and stores it, encrypted:
+// for a whole clinic (--clinic), or for one doctor's own account (--user).
 func (c *cli) vetmanagerConnect(args []string) error {
 	fs := flag.NewFlagSet("vetmanager connect", flag.ContinueOnError)
 	clinic := fs.String("clinic", "", "clinic id")
+	user := fs.String("user", "", "an Aura login: this doctor works in their own VetManager account")
 	domain := fs.String("domain", "", "the clinic's VetManager name: medvezo52 for medvezo52.vetmanager2.ru")
 	tz := fs.String("tz", "Europe/Moscow", "the clinic's time zone")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	*domain = strings.ToLower(strings.TrimSpace(*domain))
-	if *clinic == "" || *domain == "" {
-		return errors.New("--clinic and --domain are required")
+	if (*clinic == "") == (*user == "") || *domain == "" {
+		return errors.New("--domain and exactly one of --clinic, --user are required")
 	}
 	if !domainPattern.MatchString(*domain) {
 		return errors.New("--domain is only the clinic's name (letters, digits, hyphens), without .vetmanager.ru")
@@ -69,18 +59,26 @@ func (c *cli) vetmanagerConnect(args []string) error {
 	if err != nil {
 		return err
 	}
-	clinics, err := c.db.ListClinics(c.ctx)
-	if err != nil {
-		return err
-	}
 	var found *store.Clinic
-	for i := range clinics {
-		if clinics[i].ID == *clinic {
-			found = &clinics[i]
+	var doctor store.User
+	if *user != "" {
+		doctor, err = c.db.UserByUsername(c.ctx, strings.ToLower(strings.TrimSpace(*user)))
+		if err != nil {
+			return fmt.Errorf("no account %q", *user)
 		}
-	}
-	if found == nil || found.ArchivedAt != nil {
-		return fmt.Errorf("clinic %s does not exist (or is archived)", *clinic)
+	} else {
+		clinics, err := c.db.ListClinics(c.ctx)
+		if err != nil {
+			return err
+		}
+		for i := range clinics {
+			if clinics[i].ID == *clinic {
+				found = &clinics[i]
+			}
+		}
+		if found == nil || found.ArchivedAt != nil {
+			return fmt.Errorf("clinic %s does not exist (or is archived)", *clinic)
+		}
 	}
 
 	key, err := c.readSecret("VetManager REST API key: ")
@@ -110,6 +108,19 @@ func (c *cli) vetmanagerConnect(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *user != "" {
+		err = c.db.UpsertUserIntegration(c.ctx, store.Integration{
+			UserID: doctor.ID, Kind: store.KindVetManager, Domain: *domain, TimeZone: *tz, APIKeyEnc: sealed,
+		})
+		if err != nil {
+			return err
+		}
+		c.audit("vetmanager_connect", doctor.ClinicID, "user", doctor.ID, map[string]any{"domain": *domain, "time_zone": *tz})
+		fmt.Fprintf(c.out, "connected %s to VetManager %q: the key works, %d employee(s) found.\n", doctor.Username, *domain, len(users))
+		fmt.Fprintln(c.out, "This doctor now works in their own VetManager account; other doctors keep the clinic's.")
+		fmt.Fprintln(c.out, "A running API picks the change up within a minute.")
+		return nil
+	}
 	err = c.db.UpsertIntegration(c.ctx, store.Integration{
 		ClinicID: found.ID, Kind: store.KindVetManager, Domain: *domain, TimeZone: *tz, APIKeyEnc: sealed,
 	})
@@ -119,7 +130,7 @@ func (c *cli) vetmanagerConnect(args []string) error {
 	// The key itself never goes to the audit log.
 	c.audit("vetmanager_connect", found.ID, "clinic", found.ID, map[string]any{"domain": *domain, "time_zone": *tz})
 	fmt.Fprintf(c.out, "connected %s to VetManager %q: the key works, %d employee(s) found.\n", found.Name, *domain, len(users))
-	fmt.Fprintf(c.out, "Next: aura-admin vetmanager users --clinic %s, then vetmanager map USERNAME VM_USER_ID for every doctor.\n", found.ID)
+	fmt.Fprintln(c.out, "Doctors can now find the clinic's patients there, and their medical cards join the history a card is made with.")
 	fmt.Fprintln(c.out, "A running API picks the change up within a minute.")
 	return nil
 }
@@ -127,11 +138,26 @@ func (c *cli) vetmanagerConnect(args []string) error {
 func (c *cli) vetmanagerDisconnect(args []string) error {
 	fs := flag.NewFlagSet("vetmanager disconnect", flag.ContinueOnError)
 	clinic := fs.String("clinic", "", "clinic id")
+	user := fs.String("user", "", "an Aura login whose own VetManager account to disconnect")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *clinic == "" {
-		return errors.New("--clinic is required")
+	if (*clinic == "") == (*user == "") {
+		return errors.New("exactly one of --clinic, --user is required")
+	}
+	if *user != "" {
+		doctor, err := c.db.UserByUsername(c.ctx, strings.ToLower(strings.TrimSpace(*user)))
+		if err != nil {
+			return fmt.Errorf("no account %q", *user)
+		}
+		if err := c.db.DisableUserIntegration(c.ctx, doctor.ID); errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("%s has no VetManager account of their own", doctor.Username)
+		} else if err != nil {
+			return err
+		}
+		c.audit("vetmanager_disconnect", doctor.ClinicID, "user", doctor.ID, nil)
+		fmt.Fprintln(c.out, "disconnected; the stored key was erased, the doctor falls back to the clinic's connection")
+		return nil
 	}
 	err := c.db.DisableIntegration(c.ctx, *clinic)
 	if errors.Is(err, store.ErrNotFound) {
@@ -142,127 +168,6 @@ func (c *cli) vetmanagerDisconnect(args []string) error {
 	}
 	c.audit("vetmanager_disconnect", *clinic, "clinic", *clinic, nil)
 	fmt.Fprintln(c.out, "disconnected; the stored key was erased")
-	return nil
-}
-
-// vetmanagerUsers lists the clinic's VetManager employees next to the Aura
-// accounts linked to them, with a guess for the ones not linked yet.
-func (c *cli) vetmanagerUsers(args []string) error {
-	fs := flag.NewFlagSet("vetmanager users", flag.ContinueOnError)
-	clinic := fs.String("clinic", "", "clinic id")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *clinic == "" {
-		return errors.New("--clinic is required")
-	}
-	reg, err := c.registry()
-	if err != nil {
-		return err
-	}
-	client, err := reg.For(c.ctx, *clinic)
-	if err != nil {
-		return fmt.Errorf("clinic %s: %w", *clinic, err)
-	}
-	vmUsers, err := client.Users(c.ctx)
-	if err != nil {
-		return err
-	}
-	accounts, err := c.db.ListUsers(c.ctx, *clinic)
-	if err != nil {
-		return err
-	}
-	linked := map[int64]string{}
-	for _, u := range accounts {
-		if u.VMUserID != nil {
-			linked[*u.VMUserID] = u.Username
-		}
-	}
-
-	w := tabwriter.NewWriter(c.out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "VM ID\tNAME\tLOGIN\tACTIVE\tAURA USER")
-	for _, v := range vmUsers {
-		who := linked[v.ID]
-		if who == "" {
-			if guess := guessAccount(accounts, v); guess != "" {
-				who = "? " + guess
-			} else {
-				who = "-"
-			}
-		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%t\t%s\n", v.ID, v.FullName(), v.Login, v.Active, who)
-	}
-	fmt.Fprintln(w, "\n(? marks a guess by name or login: confirm it with vetmanager map)")
-	return w.Flush()
-}
-
-// guessAccount finds an unlinked Aura account that looks like the VetManager employee.
-func guessAccount(accounts []store.User, v vetmanager.User) string {
-	for _, u := range accounts {
-		if u.VMUserID != nil {
-			continue
-		}
-		if strings.EqualFold(u.DisplayName, v.FullName()) || (v.Login != "" && strings.EqualFold(u.Username, v.Login)) {
-			return u.Username
-		}
-	}
-	return ""
-}
-
-func (c *cli) vetmanagerMap(args []string) error {
-	if len(args) != 2 {
-		return errors.New("usage: vetmanager map USERNAME VM_USER_ID")
-	}
-	u, err := c.oneUser(args[:1])
-	if err != nil {
-		return err
-	}
-	id, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil || id <= 0 {
-		return errors.New("VM_USER_ID must be a positive number (see vetmanager users)")
-	}
-	reg, err := c.registry()
-	if err != nil {
-		return err
-	}
-	client, err := reg.For(c.ctx, u.ClinicID)
-	if err != nil {
-		return fmt.Errorf("the clinic of %s: %w", u.Username, err)
-	}
-	vmUsers, err := client.Users(c.ctx)
-	if err != nil {
-		return err
-	}
-	var vm *vetmanager.User
-	for i := range vmUsers {
-		if vmUsers[i].ID == id {
-			vm = &vmUsers[i]
-		}
-	}
-	if vm == nil {
-		return fmt.Errorf("VetManager has no employee %d in this clinic", id)
-	}
-	switch err := c.db.SetVMUser(c.ctx, u.ID, &id); {
-	case errors.Is(err, store.ErrConflict):
-		return fmt.Errorf("another account of this clinic is already linked to VetManager employee %d", id)
-	case err != nil:
-		return err
-	}
-	c.audit("vetmanager_map", u.ClinicID, "user", u.ID, map[string]any{"username": u.Username, "vm_user_id": id})
-	fmt.Fprintf(c.out, "%s is now %s in VetManager (%d)\n", u.Username, vm.FullName(), id)
-	return nil
-}
-
-func (c *cli) vetmanagerUnmap(args []string) error {
-	u, err := c.oneUser(args)
-	if err != nil {
-		return err
-	}
-	if err := c.db.SetVMUser(c.ctx, u.ID, nil); err != nil {
-		return err
-	}
-	c.audit("vetmanager_unmap", u.ClinicID, "user", u.ID, map[string]any{"username": u.Username})
-	fmt.Fprintf(c.out, "%s is no longer linked to VetManager\n", u.Username)
 	return nil
 }
 

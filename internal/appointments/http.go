@@ -23,9 +23,9 @@ import (
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/httpx"
 	"github.com/nikenesx/aura-server/internal/jobs"
+	"github.com/nikenesx/aura-server/internal/patients"
 	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/store"
-	"github.com/nikenesx/aura-server/internal/vetmanager"
 )
 
 const (
@@ -43,16 +43,17 @@ type Store interface {
 	FinishUpload(ctx context.Context, id, userID string) error
 	DeleteUploading(ctx context.Context, id, userID string) error
 	Audit(ctx context.Context, e store.Event) error
-	SetPatient(ctx context.Context, id, userID string, admissionID, patientID *int64, patient json.RawMessage) error
+	SetPatient(ctx context.Context, id, userID string, patientID *string, historyOff bool, snapshot, history json.RawMessage) error
 	SaveCardOnly(ctx context.Context, id string, card json.RawMessage) error
 	CreateReview(ctx context.Context, n store.NewReview) (store.Review, bool, error)
 	LatestReview(ctx context.Context, appointmentID string) (store.Review, error)
 }
 
-// Patients links a recording to the clinic's VetManager record. Nil when the
-// server has no VetManager integration.
+// Patients finds the patient a recording is about and the history that goes
+// with them. Nil when the server runs without patients (tests).
 type Patients interface {
-	Link(ctx context.Context, user store.User, admissionID, patientID int64) (vetmanager.Link, error)
+	Resolve(ctx context.Context, clinicID, userID string, ref patients.Ref) (store.Patient, error)
+	History(ctx context.Context, userID string, p store.Patient, before time.Time) (*card.History, error)
 }
 
 type Worker interface {
@@ -78,7 +79,7 @@ type Handler struct {
 	db     Store
 	audio  audio.Store
 	worker Worker
-	// Patients is optional: without it vm_* ids in a request are refused.
+	// Patients is optional: without it a patient named in a request is refused.
 	Patients Patients
 	// ReviewClinics, when not empty, limits card reviews to those clinics (ids):
 	// a pilot before everybody gets the button. ReviewModel is recorded with
@@ -140,16 +141,48 @@ func (h *Handler) partCount(size int64) int {
 	return int((size + h.PartSize - 1) / h.PartSize)
 }
 
+// patientRef is how a request names a patient: one of the clinic's own, or a
+// VetManager pet that becomes one when picked. Neither: no patient.
+type patientRef struct {
+	ID      string `json:"id"`
+	VMPetID int64  `json:"vm_pet_id"`
+}
+
+func (r *patientRef) ref() patients.Ref {
+	if r == nil {
+		return patients.Ref{}
+	}
+	return patients.Ref{ID: r.ID, VMPetID: r.VMPetID}
+}
+
+// resolve finds the patient a request names, or answers the request with the reason it cannot.
+// failed is true when the answer has been written.
+func (h *Handler) resolve(w http.ResponseWriter, r *http.Request, user store.User, ref patients.Ref) (p store.Patient, failed bool, err error) {
+	if h.Patients == nil {
+		httpx.WriteErrorCode(w, http.StatusNotFound, "patient not found", "patient_not_found")
+		return store.Patient{}, true, nil
+	}
+	p, err = h.Patients.Resolve(r.Context(), user.ClinicID, user.ID, ref)
+	switch {
+	case err == nil:
+		return p, false, nil
+	case errors.Is(err, patients.ErrNotFound):
+		httpx.WriteErrorCode(w, http.StatusNotFound, "patient not found", "patient_not_found")
+		return store.Patient{}, true, nil
+	}
+	return store.Patient{}, false, err
+}
+
 func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFrom(r.Context())
 	var req struct {
 		Filename    string `json:"filename"`
 		SizeBytes   int64  `json:"size_bytes"`
 		ContentType string `json:"content_type"`
-		// The VetManager visit or patient this recording is about, when the
-		// doctor started it from the schedule or a patient search.
-		VMAdmissionID int64 `json:"vm_admission_id"`
-		VMPatientID   int64 `json:"vm_patient_id"`
+		// The patient this recording is about, chosen before it started; null for a new one.
+		Patient *patientRef `json:"patient"`
+		// UseHistory false keeps the patient's earlier appointments away from the model.
+		UseHistory *bool `json:"use_history"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"filename\", \"size_bytes\"}")
@@ -176,19 +209,21 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve the patient before anything is created in S3. A VetManager that
 	// does not answer must not stop a doctor from recording: the recording goes
-	// ahead unlinked and the app can link it later.
-	var link *vetmanager.Link
-	wantLink := req.VMAdmissionID != 0 || req.VMPatientID != 0
-	if wantLink {
-		l, err := h.link(r.Context(), user, req.VMAdmissionID, req.VMPatientID)
+	// ahead without its patient and the app can set it later.
+	var patient *store.Patient
+	wantPatient := !req.Patient.ref().Empty()
+	if wantPatient {
+		p, failed, err := h.resolve(w, r, user, req.Patient.ref())
 		switch {
+		case failed:
+			return
 		case err == nil:
-			link = &l
-		case errors.Is(err, vetmanager.ErrUnavailable), errors.Is(err, vetmanager.ErrUnauthorized),
-			errors.Is(err, context.DeadlineExceeded):
+			patient = &p
+		case errors.Is(err, patients.ErrVMUnavailable):
 			slog.Warn("recording without its patient: vetmanager did not answer", "error", err)
 		default:
-			vetmanager.WriteError(w, err)
+			slog.Error("resolve patient", "error", err)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
 	}
@@ -212,9 +247,16 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		Status:      store.StatusUploading,
 		UploadID:    uploadID,
 		ContentType: contentType,
+		HistoryOff:  req.UseHistory != nil && !*req.UseHistory,
 	}
-	if link != nil {
-		appt.VMAdmissionID, appt.VMPatientID, appt.Patient = link.AdmissionID, &link.PatientID, link.Snapshot
+	if patient != nil {
+		snap, err := json.Marshal(patients.Snapshot(*patient))
+		if err != nil {
+			_ = h.audio.AbortUpload(context.WithoutCancel(r.Context()), key, uploadID)
+			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		appt.PatientID, appt.Patient = &patient.ID, snap
 	}
 	err = h.db.CreateAppointment(r.Context(), appt)
 	if err != nil {
@@ -224,11 +266,8 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	details := map[string]any{"filename": filename, "size_bytes": req.SizeBytes}
-	if link != nil {
-		details["vm_patient_id"] = link.PatientID
-		if link.AdmissionID != nil {
-			details["vm_admission_id"] = *link.AdmissionID
-		}
+	if patient != nil {
+		details["patient_id"] = patient.ID
 	}
 	h.audit(r, user, "upload_create", id, details)
 	resp := map[string]any{
@@ -236,94 +275,134 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		"part_size":  h.PartSize,
 		"part_count": h.partCount(req.SizeBytes),
 	}
-	if wantLink {
-		resp["patient_linked"] = link != nil
+	if wantPatient {
+		resp["patient_linked"] = patient != nil
 	}
 	httpx.WriteJSON(w, http.StatusCreated, resp)
 }
 
-// link asks VetManager about the patient; the answer is limited to what Patients allows.
-func (h *Handler) link(ctx context.Context, user store.User, admissionID, patientID int64) (vetmanager.Link, error) {
-	if h.Patients == nil {
-		return vetmanager.Link{}, vetmanager.ErrNotConnected
-	}
-	return h.Patients.Link(ctx, user, admissionID, patientID)
-}
-
-// SetPatient links an appointment to a VetManager visit or patient, or unlinks
-// it when the body names neither. A card nobody has edited gets the patient's
-// header at once; an edited one is left alone (the doctor can regenerate it).
+// SetPatient sets the patient an appointment is about, or removes it when the
+// body names nobody, and switches the use of the patient's history on or off.
+// The history is gathered again. A card nobody has edited is made again when
+// the patient or what the model is told about them changed; an edited one is
+// left alone (the doctor can regenerate it).
 func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 	a, ok := h.find(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
-		VMAdmissionID int64 `json:"vm_admission_id"`
-		VMPatientID   int64 `json:"vm_patient_id"`
+		patientRef
+		// UseHistory omitted keeps the appointment's current choice.
+		UseHistory *bool `json:"use_history"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"vm_admission_id\"} or {\"vm_patient_id\"}, or {} to unlink")
+		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"id\"} or {\"vm_pet_id\"} of a patient, or {} for none; \"use_history\" is optional")
 		return
 	}
 	user, _ := auth.UserFrom(r.Context())
+	historyOff := a.HistoryOff
+	if req.UseHistory != nil {
+		historyOff = !*req.UseHistory
+	}
 
-	if req.VMAdmissionID == 0 && req.VMPatientID == 0 {
-		if err := h.db.SetPatient(r.Context(), a.ID, user.ID, nil, nil, nil); err != nil {
-			slog.Error("unlink patient", "id", a.ID, "error", err)
+	var patient *store.Patient
+	if ref := req.ref(); !ref.Empty() {
+		p, failed, err := h.resolve(w, r, user, ref)
+		switch {
+		case failed:
+			return
+		case errors.Is(err, patients.ErrVMUnavailable):
+			httpx.WriteErrorCode(w, http.StatusServiceUnavailable, "vetmanager is unavailable", "vetmanager_unavailable")
+			return
+		case err != nil:
+			slog.Error("resolve patient", "id", a.ID, "error", err)
 			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		h.audit(r, user, "patient_unlink", a.ID, nil)
-		httpx.WriteJSON(w, http.StatusOK, map[string]any{"patient": nil, "card_updated": false})
-		return
+		patient = &p
 	}
 
-	link, err := h.link(r.Context(), user, req.VMAdmissionID, req.VMPatientID)
-	if err != nil {
-		vetmanager.WriteError(w, err)
-		return
+	var (
+		patientID *string
+		snapshot  json.RawMessage
+		history   *card.History
+	)
+	if patient != nil {
+		patientID = &patient.ID
+		var err error
+		if snapshot, err = json.Marshal(patients.Snapshot(*patient)); err != nil {
+			httpx.WriteError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		if !historyOff && h.Patients != nil {
+			// A history that cannot be had does not stop the change: the card is made without it.
+			if history, err = h.Patients.History(r.Context(), user.ID, *patient, a.CreatedAt); err != nil {
+				slog.Error("gather history", "id", a.ID, "error", err)
+				history = nil
+			}
+		}
 	}
-	if err := h.db.SetPatient(r.Context(), a.ID, user.ID, link.AdmissionID, &link.PatientID, link.Snapshot); err != nil {
-		slog.Error("link patient", "id", a.ID, "error", err)
+	var historyJSON json.RawMessage
+	if !history.Empty() {
+		historyJSON, _ = json.Marshal(history)
+	}
+
+	if err := h.db.SetPatient(r.Context(), a.ID, user.ID, patientID, historyOff, snapshot, historyJSON); err != nil {
+		slog.Error("set patient", "id", a.ID, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	details := map[string]any{"vm_patient_id": link.PatientID}
-	if link.AdmissionID != nil {
-		details["vm_admission_id"] = *link.AdmissionID
+	details := map[string]any{"use_history": !historyOff}
+	action := "patient_unlink"
+	if patient != nil {
+		action, details["patient_id"] = "patient_link", patient.ID
 	}
-	h.audit(r, user, "patient_link", a.ID, details)
+	h.audit(r, user, action, a.ID, details)
 
-	updated := false
-	if len(a.Card) > 0 && a.CardEditedAt == nil {
-		updated = h.applyPatientToCard(r.Context(), a, link.Snapshot)
+	// The card changes only if what the model is told changes.
+	changed := !sameID(a.PatientID, patientID) || string(canonicalJSON(a.History)) != string(canonicalJSON(historyJSON))
+	regenerating := false
+	if changed && len(a.Card) > 0 && a.CardEditedAt == nil && a.Status == store.StatusDone && h.worker.CardsEnabled() {
+		switch err := h.db.RestartCard(r.Context(), a.ID, user.ID, jobs.ProgressWritingCard); {
+		case err == nil:
+			regenerating = true
+			h.worker.NotifyCards()
+		case !errors.Is(err, store.ErrNotFound):
+			slog.Error("regenerate card for the new patient", "id", a.ID, "error", err)
+		}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"patient": json.RawMessage(link.Snapshot), "card_updated": updated})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"patient":           orNull(snapshot),
+		"patient_id":        patientID,
+		"use_history":       !historyOff,
+		"history":           orNull(historyJSON),
+		"card_regenerating": regenerating,
+	})
 }
 
-// applyPatientToCard lays the patient's header over a finished card.
-func (h *Handler) applyPatientToCard(ctx context.Context, a store.Appointment, snapshot json.RawMessage) bool {
-	var p card.Patient
-	if err := json.Unmarshal(snapshot, &p); err != nil {
-		return false
+func sameID(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
 	}
-	p.At = a.CreatedAt
-	c, err := card.Decode(a.Card)
+	return *a == *b
+}
+
+// canonicalJSON is v with its formatting normalised, so a stored document and a
+// freshly marshalled one compare equal; nil for none.
+func canonicalJSON(v json.RawMessage) json.RawMessage {
+	if len(v) == 0 {
+		return nil
+	}
+	var x any
+	if err := json.Unmarshal(v, &x); err != nil {
+		return v
+	}
+	out, err := json.Marshal(x)
 	if err != nil {
-		slog.Error("decode stored card", "id", a.ID, "error", err)
-		return false
+		return v
 	}
-	card.ApplyPatient(c, &p)
-	raw, err := json.Marshal(c)
-	if err != nil {
-		return false
-	}
-	if err := h.db.SaveCardOnly(ctx, a.ID, raw); err != nil {
-		slog.Error("save card header", "id", a.ID, "error", err)
-		return false
-	}
-	return true
+	return out
 }
 
 // createLegacy takes a multipart "file" field and streams it into S3: a long

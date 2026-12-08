@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
+	"github.com/nikenesx/aura-server/internal/patients"
 	"github.com/nikenesx/aura-server/internal/store"
 	"github.com/nikenesx/aura-server/internal/store/storetest"
 	"github.com/nikenesx/aura-server/internal/vetmanager"
@@ -42,13 +44,20 @@ func (fakeRunner) Transcribe(context.Context, string, string) (jobs.Result, erro
 	}, nil
 }
 
-type fakeCards struct{}
+// fakeCards writes a card with only the pet's name and remembers who the last
+// card was made for.
+type fakeCards struct {
+	patient atomic.Value // *card.Patient
+	calls   atomic.Int32
+}
 
-func (fakeCards) Roles(context.Context, []card.Line) (map[string]string, error) {
+func (*fakeCards) Roles(context.Context, []card.Line) (map[string]string, error) {
 	return map[string]string{"speaker_0": card.RoleDoctor, "speaker_1": card.RoleOwner}, nil
 }
 
-func (fakeCards) Make(context.Context, []card.Line, map[string]string, *card.Patient, func(float64)) (*card.Card, error) {
+func (f *fakeCards) Make(_ context.Context, _ []card.Line, _ map[string]string, p *card.Patient, _ func(float64)) (*card.Card, error) {
+	f.patient.Store(p)
+	f.calls.Add(1)
 	return card.Decode([]byte(`{"template":"vet_appointment_v1","roles":{"speaker_0":"doctor","speaker_1":"owner"},
 		"sections":[{"fields":[{"key":"pet_name","value":"Муся","sources":[1]}]}]}`))
 }
@@ -61,6 +70,7 @@ type api struct {
 	env      *storetest.Env
 	clinicID string
 	handler  *appointments.Handler
+	cards    *fakeCards
 }
 
 func newAPI(t *testing.T, maxUpload int64) *api {
@@ -89,7 +99,8 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 	}
 
 	worker := jobs.NewWorker(db, rec, fakeRunner{})
-	worker.EnableCards(fakeCards{})
+	cards := &fakeCards{}
+	worker.EnableCards(cards)
 	worker.EnableReviews(db, fakeReviews{})
 	if err := worker.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -106,10 +117,12 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 	if vm != nil {
 		registry = vm(db)
 	}
-	h.Patients = registry
-	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, vetmanager.NewHandler(registry, db)))
+	patientsService := patients.NewService(db, registry)
+	worker.EnablePatients(patientsService)
+	h.Patients = patientsService
+	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, patients.NewHandler(patientsService, db)))
 	t.Cleanup(srv.Close)
-	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID, handler: h}
+	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID, handler: h, cards: cards}
 }
 
 // addDoctor creates a second doctor in the same clinic.

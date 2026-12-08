@@ -39,7 +39,6 @@ func TestVetManagerCommands(t *testing.T) {
 	e := storetest.New(t)
 	ctx := context.Background()
 	fakeVetManager(t)
-	petrov, sidorova := e.AddUser(t, "petrov"), e.AddUser(t, "sidorova")
 
 	connect := []string{"vetmanager", "connect", "--clinic", e.Clinic.ID, "--domain", "demo-clinic"}
 
@@ -81,45 +80,11 @@ func TestVetManagerCommands(t *testing.T) {
 		t.Fatalf("the stored key does not open: %q %v", plain, err)
 	}
 
-	out, err = admin(t, e, "", "vetmanager", "users", "--clinic", e.Clinic.ID)
-	if err != nil || !strings.Contains(out, "Петров Пётр") || !strings.Contains(out, "? petrov") || !strings.Contains(out, "? sidorova") {
-		t.Fatalf("users: %q %v", out, err)
-	}
-
-	if out, err = admin(t, e, "", "vetmanager", "map", "petrov", "7"); err != nil || !strings.Contains(out, "Петров Пётр") {
-		t.Fatalf("map: %q %v", out, err)
-	}
-	if u, _ := e.DB.UserByID(ctx, petrov.ID); u.VMUserID == nil || *u.VMUserID != 7 {
-		t.Fatalf("not linked: %+v", u.VMUserID)
-	}
-	if _, err = admin(t, e, "", "vetmanager", "map", "sidorova", "7"); err == nil || !strings.Contains(err.Error(), "already linked") {
-		t.Fatalf("the same employee twice: %v", err)
-	}
-	if _, err = admin(t, e, "", "vetmanager", "map", "sidorova", "99"); err == nil {
-		t.Fatal("an employee VetManager does not have must be refused")
-	}
-	if _, err = admin(t, e, "", "vetmanager", "map", "sidorova", "x"); err == nil {
-		t.Fatal("a non-numeric id must be refused")
-	}
-	if out, err = admin(t, e, "", "vetmanager", "users", "--clinic", e.Clinic.ID); err != nil || !strings.Contains(out, "petrov") || strings.Contains(out, "? petrov") {
-		t.Fatalf("a linked account is shown without a question mark: %q %v", out, err)
-	}
-	if _, err = admin(t, e, "", "vetmanager", "unmap", "petrov"); err != nil {
-		t.Fatal(err)
-	}
-	if u, _ := e.DB.UserByID(ctx, petrov.ID); u.VMUserID != nil {
-		t.Fatal("still linked after unmap")
-	}
-	_ = sidorova
-
 	if out, err = admin(t, e, "", "vetmanager", "disconnect", "--clinic", e.Clinic.ID); err != nil || !strings.Contains(out, "erased") {
 		t.Fatalf("disconnect: %q %v", out, err)
 	}
 	if in, _ = e.DB.Integration(ctx, e.Clinic.ID); in.Enabled || len(in.APIKeyEnc) != 0 {
 		t.Fatalf("after disconnect: %+v", in)
-	}
-	if _, err = admin(t, e, "", "vetmanager", "users", "--clinic", e.Clinic.ID); err == nil {
-		t.Fatal("a disconnected clinic has no employees to list")
 	}
 	if _, err = admin(t, e, "", "vetmanager", "disconnect", "--clinic", store.NewID()); err == nil {
 		t.Fatal("disconnecting a clinic that was never connected must say so")
@@ -133,7 +98,7 @@ func TestVetManagerCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"vetmanager_connect", "vetmanager_map", "vetmanager_unmap", "vetmanager_disconnect"} {
+	for _, want := range []string{"vetmanager_connect", "vetmanager_disconnect"} {
 		if !strings.Contains(actions, want) {
 			t.Errorf("audit lacks %s: %q", want, actions)
 		}

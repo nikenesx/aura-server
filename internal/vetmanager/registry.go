@@ -119,9 +119,11 @@ type HostResolver interface {
 // IntegrationStore is the part of the database the registry reads.
 type IntegrationStore interface {
 	Integration(ctx context.Context, clinicID string) (store.Integration, error)
+	UserIntegration(ctx context.Context, userID string) (store.Integration, error)
 }
 
-// Registry hands out a ready client for a clinic. A change made from the
+// Registry hands out a ready client for a doctor: their own VetManager account
+// when they have one, otherwise the clinic's. A change made from the
 // command line (connect, disconnect) reaches a running server within clientTTL.
 type Registry struct {
 	db       IntegrationStore
@@ -153,34 +155,52 @@ func NewRegistry(db IntegrationStore, box *secretbox.Box) *Registry {
 // SetResolver replaces how clinics' addresses are found; for tests.
 func (g *Registry) SetResolver(r HostResolver) { g.resolver = r }
 
+// withResolver is SetResolver that returns the registry; for tests.
+func (g *Registry) withResolver(r HostResolver) *Registry { g.resolver = r; return g }
+
 // Enabled reports whether the server can talk to VetManager at all.
 func (g *Registry) Enabled() bool { return g.box != nil }
 
-// For returns the clinic's client, or ErrNotConnected.
-func (g *Registry) For(ctx context.Context, clinicID string) (*Client, error) {
+// For returns the doctor's client, or ErrNotConnected. userID may be empty: then
+// only the clinic's connection is looked at.
+func (g *Registry) For(ctx context.Context, clinicID, userID string) (*Client, error) {
+	cacheKey := clinicID + "/" + userID
 	g.mu.Lock()
-	if e, ok := g.clients[clinicID]; ok && time.Now().Before(e.expires) {
+	if e, ok := g.clients[cacheKey]; ok && time.Now().Before(e.expires) {
 		g.mu.Unlock()
 		return e.client, e.err
 	}
 	g.mu.Unlock()
 
-	c, err := g.build(ctx, clinicID)
+	c, err := g.build(ctx, clinicID, userID)
 	if err != nil && !errors.Is(err, ErrNotConnected) {
 		// A lookup that failed for a passing reason is not remembered.
 		return nil, err
 	}
 	g.mu.Lock()
-	g.clients[clinicID] = clientEntry{client: c, err: err, expires: time.Now().Add(clientTTL)}
+	g.clients[cacheKey] = clientEntry{client: c, err: err, expires: time.Now().Add(clientTTL)}
 	g.mu.Unlock()
 	return c, err
 }
 
-func (g *Registry) build(ctx context.Context, clinicID string) (*Client, error) {
+func (g *Registry) build(ctx context.Context, clinicID, userID string) (*Client, error) {
 	if g.box == nil {
 		return nil, ErrNotConnected
 	}
-	in, err := g.db.Integration(ctx, clinicID)
+	scope := clinicID
+	in, err := store.Integration{}, error(store.ErrNotFound)
+	if userID != "" {
+		in, err = g.db.UserIntegration(ctx, userID)
+		scope = userID
+		// A doctor whose own connection is switched off falls back to the clinic's.
+		if err == nil && !in.Enabled {
+			err = store.ErrNotFound
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		scope = clinicID
+		in, err = g.db.Integration(ctx, clinicID)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, ErrNotConnected
 	}
@@ -199,6 +219,6 @@ func (g *Registry) build(ctx context.Context, clinicID string) (*Client, error) 
 		return nil, err
 	}
 	return NewClient(Config{
-		BaseURL: base, APIKey: string(key), TimeZone: in.TimeZone, HTTP: g.hc, Cache: g.cache, Scope: clinicID,
+		BaseURL: base, APIKey: string(key), TimeZone: in.TimeZone, HTTP: g.hc, Cache: g.cache, Scope: scope, Domain: in.Domain,
 	})
 }

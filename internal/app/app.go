@@ -17,6 +17,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/llm"
+	"github.com/nikenesx/aura-server/internal/patients"
 	"github.com/nikenesx/aura-server/internal/review"
 	"github.com/nikenesx/aura-server/internal/secretbox"
 	"github.com/nikenesx/aura-server/internal/server"
@@ -112,10 +113,12 @@ func Run() error {
 		slog.Warn("INTEGRATIONS_KEY is empty, the VetManager integration is disabled")
 	}
 	vmRegistry := vetmanager.NewRegistry(db, box)
-	vmHandler := vetmanager.NewHandler(vmRegistry, db)
+	patientsService := patients.NewService(db, vmRegistry)
+	patientsHandler := patients.NewHandler(patientsService, db)
+	worker.EnablePatients(patientsService)
 
 	appointmentsHandler := appointments.NewHandler(db, recordings, worker)
-	appointmentsHandler.Patients = vmRegistry
+	appointmentsHandler.Patients = patientsService
 	appointmentsHandler.MaxUpload = cfg.MaxUploadBytes
 	appointmentsHandler.UploadTimeout = cfg.UploadTimeout
 	appointmentsHandler.PartSize = cfg.UploadPartSize
@@ -129,7 +132,7 @@ func Run() error {
 		}
 	}
 
-	router := server.NewRouter(healthHandler, authService, appointmentsHandler, vmHandler)
+	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler)
 	srv := server.New(cfg, router)
 
 	// Order matters: stop taking requests, then stop the worker and the

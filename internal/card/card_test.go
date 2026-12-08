@@ -424,7 +424,7 @@ func TestRolesExcerptKeepsLateSpeakers(t *testing.T) {
 func TestMakeUsesTheClinicsRecordForTheHeader(t *testing.T) {
 	m := &fakeModel{reply: reply}
 	patient := &Patient{
-		VMPatientID: 55, Name: "Муся", Species: "Кошка", Sex: "female", OwnerName: "Иванова Анна Петровна",
+		Name: "Муся", Species: "Кошка", Sex: "female", OwnerName: "Иванова Анна Петровна",
 		Birthday: "2020-05-01", At: time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC),
 	}
 	c, err := newTestGenerator(m).Make(context.Background(), lines, nil, patient, nil)
@@ -438,7 +438,7 @@ func TestMakeUsesTheClinicsRecordForTheHeader(t *testing.T) {
 		}
 	}
 	// The model's guess at the owner is replaced by the record's name, with no phrase to cite.
-	if f := field(t, c, "owner_name"); *f.Value != "Иванова Анна Петровна" || f.Origin != OriginVetManager || len(f.Sources) != 0 {
+	if f := field(t, c, "owner_name"); *f.Value != "Иванова Анна Петровна" || f.Origin != OriginPatient || len(f.Sources) != 0 {
 		t.Fatalf("owner_name: %+v", f)
 	}
 	if f := field(t, c, "species"); f.Value == nil || *f.Value != "Кошка" {
@@ -456,7 +456,7 @@ func TestMakeUsesTheClinicsRecordForTheHeader(t *testing.T) {
 	if _, err := newTestGenerator(plain).Make(context.Background(), lines, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(plain.messages[1].Content, "медицинской информационной системы") {
+	if strings.Contains(plain.messages[1].Content, "карточки клиники") {
 		t.Error("no patient, no block")
 	}
 }

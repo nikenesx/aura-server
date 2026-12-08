@@ -21,8 +21,8 @@ type summaryView struct {
 	Species     string       `json:"species,omitempty"`
 	OwnerName   string       `json:"owner_name,omitempty"`
 	Diagnosis   string       `json:"diagnosis,omitempty"`
-	// The VetManager patient the recording is linked to, when it is.
-	VMPatientID *int64 `json:"vm_patient_id,omitempty"`
+	// The patient the recording is about, when one was chosen.
+	PatientID *string `json:"patient_id,omitempty"`
 }
 
 // detailView is everything the appointment screen shows. JSON documents pass
@@ -43,10 +43,12 @@ type detailView struct {
 	Card         json.RawMessage `json:"card"`
 	CardEditedAt *time.Time      `json:"card_edited_at"`
 	CardError    string          `json:"card_error,omitempty"`
-	// The VetManager visit and patient, and the patient header taken from it.
-	VMAdmissionID *int64          `json:"vm_admission_id"`
-	VMPatientID   *int64          `json:"vm_patient_id"`
-	Patient       json.RawMessage `json:"patient"`
+	// The patient, the header taken from their record, whether their earlier
+	// appointments are shown to the model, and the ones that were.
+	PatientID  *string         `json:"patient_id"`
+	Patient    json.RawMessage `json:"patient"`
+	UseHistory bool            `json:"use_history"`
+	History    json.RawMessage `json:"history"`
 	// Review is the state of the card review, null when none was asked for.
 	Review *reviewBadge `json:"review"`
 }
@@ -69,9 +71,10 @@ func detail(a store.Appointment) detailView {
 		CardEditedAt: a.CardEditedAt,
 		CardError:    a.CardError,
 
-		VMAdmissionID: a.VMAdmissionID,
-		VMPatientID:   a.VMPatientID,
-		Patient:       orNull(a.Patient),
+		PatientID:  a.PatientID,
+		Patient:    orNull(a.Patient),
+		UseHistory: !a.HistoryOff,
+		History:    orNull(a.History),
 	}
 }
 
@@ -87,7 +90,7 @@ func summary(a store.Appointment) summaryView {
 		CardError:   a.CardError,
 	}
 	v.PetName, v.Species, v.OwnerName, v.Diagnosis = a.PetName, a.Species, a.OwnerName, a.Diagnosis
-	v.VMPatientID = a.VMPatientID
+	v.PatientID = a.PatientID
 	return v
 }
 

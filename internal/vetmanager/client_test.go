@@ -54,53 +54,48 @@ func serve(body []byte) http.HandlerFunc {
 	}
 }
 
-func TestAdmissionsParsesNestedPatientAndDropsDeleted(t *testing.T) {
-	var gotFilter, gotSort string
+func TestMedicalCardsAreReadLeniently(t *testing.T) {
+	var gotFilter, gotSort, gotLimit string
 	c, _ := fakeVM(t, map[string]http.HandlerFunc{
-		"/rest/api/admission": func(w http.ResponseWriter, r *http.Request) {
-			gotFilter, gotSort = r.URL.Query().Get("filter"), r.URL.Query().Get("sort")
-			serve(fixture(t, "admissions.json"))(w, r)
+		"/rest/api/MedicalCards": func(w http.ResponseWriter, r *http.Request) {
+			gotFilter, gotSort, gotLimit = r.URL.Query().Get("filter"), r.URL.Query().Get("sort"), r.URL.Query().Get("limit")
+			serve(fixture(t, "medicalcards.json"))(w, r)
 		},
 	})
-	from := time.Date(2026, 12, 6, 0, 0, 0, 0, c.Location())
-	list, err := c.Admissions(context.Background(), 7, from, from.Add(24*time.Hour))
+	list, err := c.MedicalCards(context.Background(), 55, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 1 {
-		t.Fatalf("the deleted visit must be dropped, got %d", len(list))
+	if len(list) != 2 || list[0].ID != 302 || list[1].ID != 301 {
+		t.Fatalf("latest first, at most two, the undated one dropped: %+v", list)
 	}
-	a := list[0]
-	if a.ID != 101 || a.UserID != 7 || a.PatientID != 55 || a.ClientID != 9 || a.Status != "accepted" {
-		t.Fatalf("ids/status: %+v", a)
+	m := list[0]
+	if m.Diagnosis != "Гастрит" || m.Recommendations != "Диета\nОмепразол 5 мг 2 раза в день" || m.WeightKg != 4.2 {
+		t.Fatalf("fields: %+v", m)
 	}
-	if got := a.At.Format("2006-01-02 15:04 -0700"); got != "2026-12-06 10:30 +0300" {
+	if got := m.At.Format("2006-01-02 15:04 -0700"); got != "2026-11-20 10:15 +0300" {
 		t.Fatalf("time in the clinic's zone: %s", got)
 	}
-	if a.Length != 30*time.Minute {
-		t.Fatalf("length %v", a.Length)
-	}
-	p := a.Pet
-	if p.ID != 55 || p.Name != "Муся" || p.Species != "Кошка" || p.Breed != "Британская короткошёрстная" || p.Sex != "female" {
-		t.Fatalf("pet: %+v", p)
-	}
-	if p.Birthday == nil || p.Birthday.Format("2006-01-02") != "2020-05-01" || p.WeightKg != 4.5 {
-		t.Fatalf("pet birthday/weight: %+v", p)
-	}
-	if a.OwnerName != "Иванова Анна Петровна" || p.OwnerName != a.OwnerName {
-		t.Fatalf("owner: %q / %q", a.OwnerName, p.OwnerName)
+	// A number where text was expected, and the diagnosis kept in the other field.
+	if list[1].Diagnosis != "42" || list[1].Description != "Вакцинация" {
+		t.Fatalf("lenient fields: %+v", list[1])
 	}
 
 	var conds []cond
-	if err := json.Unmarshal([]byte(gotFilter), &conds); err != nil || len(conds) != 3 {
+	if err := json.Unmarshal([]byte(gotFilter), &conds); err != nil || len(conds) != 1 ||
+		conds[0].Property != "patient_id" || conds[0].Operator != "=" {
 		t.Fatalf("filter %q: %v", gotFilter, err)
 	}
-	if conds[0].Property != "user_id" || conds[1].Operator != ">=" || conds[1].Value != "2026-12-06 00:00:00" ||
-		conds[2].Operator != "<" || conds[2].Value != "2026-12-07 00:00:00" {
-		t.Fatalf("filter: %+v", conds)
+	if !strings.Contains(gotSort, "date_create") || !strings.Contains(gotSort, "DESC") || gotLimit != "2" {
+		t.Fatalf("sort %q limit %q", gotSort, gotLimit)
 	}
-	if !strings.Contains(gotSort, "admission_date") {
-		t.Fatalf("sort %q", gotSort)
+}
+
+func TestMedicalCardsOfAPatientWithNone(t *testing.T) {
+	c, _ := fakeVM(t, map[string]http.HandlerFunc{"/rest/api/MedicalCards": serve([]byte(`{"success":true,"data":{"totalCount":0}}`))})
+	list, err := c.MedicalCards(context.Background(), 1, 5)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("%v, %v", list, err)
 	}
 }
 
