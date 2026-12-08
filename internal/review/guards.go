@@ -11,7 +11,7 @@ import (
 
 // Caps on what the doctor is shown, however much the model wrote.
 const (
-	maxMissed       = 8
+	maxMissed       = 4
 	maxPrescription = 6
 	maxDifferential = 5
 )
@@ -63,13 +63,18 @@ func (g *guard) assemble(r reply) (items []Item, dropped int) {
 		items = append(items, it)
 	}
 
+	// The cap counts the questions kept, so one the guards drop does not use
+	// up a place.
+	kept := 0
 	for i, f := range r.MissedQuestions {
-		if i >= maxMissed {
+		if kept >= maxMissed {
 			dropped += len(r.MissedQuestions) - i
 			break
 		}
+		before := len(items)
 		it, ok := g.missed(f)
 		add(it, ok)
+		kept += len(items) - before
 	}
 	for i, f := range r.PrescriptionIssues {
 		if i >= maxPrescription {
@@ -121,9 +126,17 @@ func categoryRank(c string) int {
 	return 3
 }
 
+// citationInProse is a phrase reference the model leaves in its prose, like [1, 2];
+// the sources field already carries them.
+var citationInProse = regexp.MustCompile(`\s*\[\d+(?:\s*[,;–-]\s*\d+)*\]`)
+
+func stripCitations(s string) string {
+	return strings.TrimSpace(citationInProse.ReplaceAllString(s, ""))
+}
+
 // base turns a model finding into an item, or says there is nothing in it.
 func (g *guard) base(f finding, category string) (Item, bool) {
-	title, detail := shorten(f.Title, 200), shorten(f.Detail, 700)
+	title, detail := shorten(stripCitations(f.Title), 200), shorten(stripCitations(f.Detail), 700)
 	if title == "" || detail == "" {
 		return Item{}, false
 	}
@@ -145,6 +158,8 @@ func (g *guard) missed(f finding) (Item, bool) {
 	if !ok {
 		return it, false
 	}
+	// A question not asked is a hint, never an alarm.
+	it.Severity = SeverityInfo
 	for _, t := range topics {
 		if !t.title.MatchString(it.Title) {
 			continue

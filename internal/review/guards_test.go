@@ -180,3 +180,17 @@ func TestEmptyFindingsAreDropped(t *testing.T) {
 		t.Errorf("dropped %d", dropped)
 	}
 }
+
+func TestQuestionsAreHintsAndCitationsStayOutOfTheText(t *testing.T) {
+	items, _ := assemble(t, nil, reply{
+		MissedQuestions: []finding{{Title: "Контакт с животными", Detail: "Не уточнено [1, 2] — важно.", Severity: "warning"}},
+		Differential:    []finding{{Title: "Панкреатит", Detail: "Рвота [1].", Sources: []int{1}}},
+	})
+	q := find(items, "Контакт с животными")
+	if q == nil || q.Severity != SeverityInfo || strings.Contains(q.Detail, "[") || q.Detail != "Не уточнено — важно." {
+		t.Errorf("question = %+v", q)
+	}
+	if d := find(items, "Панкреатит"); d == nil || d.Detail != "Рвота." {
+		t.Errorf("diagnosis = %+v", d)
+	}
+}

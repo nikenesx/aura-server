@@ -14,7 +14,7 @@ var responseSchema = json.RawMessage(`{
   "type": "object",
   "properties": {
     "missed_questions": {
-      "type": "array", "maxItems": 8,
+      "type": "array", "maxItems": 4,
       "items": {
         "type": "object",
         "properties": {

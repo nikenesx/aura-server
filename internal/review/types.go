@@ -19,7 +19,7 @@ import (
 
 // PromptVersion names the prompt and guards that make a review. Change it with
 // them, so the doctors' verdicts can be compared across versions.
-const PromptVersion = "review_v1"
+const PromptVersion = "review_v2"
 
 // Disclaimer goes with every review.
 const Disclaimer = "Подсказки сформированы ИИ и не заменяют решение врача."
