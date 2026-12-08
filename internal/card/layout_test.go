@@ -100,7 +100,7 @@ func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
 	for _, keep := range []string{
 		"На что жалуется хозяин животного сейчас:\nЗуд\nи покраснение\nСколько времени назад заметил:\n—\n",
 		"Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!\n—\n",
-		"Ринит: нет\n", "Конъюнктивит: есть\n", "верхний отдел патология\\норма норма\n", "нижний отдел патология/норма норма; норма\nОсмотр:\n—",
+		"Ринит: нет\n", "Конъюнктивит: есть\n", "верхний отдел норма\n", "нижний отдел норма; норма\nОсмотр:\n—",
 	} {
 		if !strings.Contains(got, keep) {
 			t.Errorf("missing %q in:\n%s", keep, got)
@@ -170,7 +170,7 @@ func TestLayoutDropsAnEchoedQuestion(t *testing.T) {
 	}
 	for _, want := range []string{
 		"На что жалуется хозяин животного сейчас:\n—\nСколько времени назад заметил:\n—\n",
-		"Ринит: —", "Аускультация ДС: верхний отдел патология\\норма —", "нижний отдел патология/норма норма\nОсмотр:\nЧистые уши",
+		"Ринит: —", "Аускультация ДС: верхний отдел —", "нижний отдел норма\nОсмотр:\nЧистые уши",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
@@ -251,5 +251,15 @@ func TestTranscriptText(t *testing.T) {
 	}
 	if TranscriptText(json.RawMessage(`nope`), nil) != "" {
 		t.Fatal("an unreadable transcript is empty")
+	}
+}
+
+func TestFillTemplateDropsReadyChoices(t *testing.T) {
+	tpl := "Рвота: да/нет {{{textfield}}}\nверхний отдел патология\\норма {{{textfield}}}\nнижний отдел патология/норма  {{{textfield}}}\nРинит: {{{textfield}}}\nЛимфоузлы: патология/норма, размер\n{{{textarea}}}"
+	slots := parseSlots(tpl)
+	got := fillTemplate(tpl, slots, []string{"да", "норма", "", "нет", "без патологии"})
+	want := "Рвота: да\nверхний отдел норма\nнижний отдел —\nРинит: нет\nЛимфоузлы: патология/норма, размер\nбез патологии"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }

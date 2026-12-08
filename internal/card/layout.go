@@ -17,7 +17,7 @@ import (
 
 // LayoutPromptVersion is part of the hash of a laid-out card: a new prompt
 // makes the stored ones stale.
-const LayoutPromptVersion = "template_v4"
+const LayoutPromptVersion = "template_v5"
 
 // layoutMaxTokens bounds the laid-out card: it is the card's own text again.
 const layoutMaxTokens = 6144
@@ -178,7 +178,8 @@ const slotsPrompt = `Ты заполняешь шаблон карты вете�
 5. Формулировки врача не переписывай: сохраняй его слова, цифры и единицы.
 6. Пометки капсом в вопросе (например "НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ") — указания клиники врачу, а не данные: не пересказывай их.
 7. Тип «строка» — короткий ответ в одну строку. Тип «абзац» — ответ из нескольких предложений.
-8. Один факт может стоять в нескольких полях: шаблон клиники сам повторяет жалобы, историю и осмотр в разных разделах. Если факт относится к вопросу поля, укажи его и там, не пропускай поле только потому, что факт уже назван выше. Простой текст, без разметки.
+8. Если в вопросе поля через «/» или «\» перечислены готовые варианты (например «да/нет», «патология/норма»), answer — один из них, без повтора самих вариантов («да», «норма»); если ничего не сказано — "—". Короткую деталь можно добавить после варианта («да, один раз»).
+9. Один факт может стоять в нескольких полях: шаблон клиники сам повторяет жалобы, историю и осмотр в разных разделах. Если факт относится к вопросу поля, укажи его и там, не пропускай поле только потому, что факт уже назван выше. Простой текст, без разметки.
 
 Пример. Поле 1 (абзац): «Жалобы:», поле 2 (строка): «Рвота: да/нет». Карта: «Жалобы: чешется ухо». Расшифровка: «владелец: рвоты нет». Ответ: [{"n":1,"answer":"Чешется ухо"},{"n":2,"answer":"—"}].`
 
@@ -332,7 +333,12 @@ func fillTemplate(template string, slots []slot, answers []string) string {
 	var b strings.Builder
 	prev := 0
 	for i, sl := range slots {
-		b.WriteString(template[prev:sl.start])
+		head := template[prev:sl.start]
+		if sl.line {
+			// "Рвота: да/нет <поле>" becomes "Рвота: да": the ready choices give way to the answer.
+			head = withoutChoices(head)
+		}
+		b.WriteString(head)
 		answer := ""
 		if i < len(answers) {
 			answer = strings.TrimSpace(answers[i])
@@ -348,4 +354,18 @@ func fillTemplate(template string, slots []slot, answers []string) string {
 	}
 	b.WriteString(template[prev:])
 	return strings.TrimSpace(b.String())
+}
+
+// choicesRe is a run of words joined by "/" or "\" at the very end of a line
+// of the template, right before a field: "да/нет", "патология\норма".
+var choicesRe = regexp.MustCompile(`[\p{L}-]+(?:[ \t]*[/\\][ \t]*[\p{L}-]+)+[ \t]*$`)
+
+// withoutChoices drops the choices the clinic printed before a one-line field.
+func withoutChoices(head string) string {
+	lineStart := strings.LastIndexAny(head, "\r\n") + 1
+	loc := choicesRe.FindStringIndex(head[lineStart:])
+	if loc == nil {
+		return head
+	}
+	return head[:lineStart+loc[0]]
 }
