@@ -159,10 +159,15 @@ func (e *evidence) check(text string, sources []int, split bool) (kept string, b
 	}
 	var b strings.Builder
 	backed = slices.Clone(sources)
+	// seen drops a piece the reply already gave: a model that loops writes
+	// "ранее: кашель, отёк глаза" thirty times until the length cap.
+	seen := map[string]bool{}
 	for i, p := range parts {
-		if strings.TrimSpace(p) == "" {
+		key := strings.ToLower(strings.TrimSpace(p))
+		if key == "" || seen[key] {
 			continue
 		}
+		seen[key] = true
 		ok := e.said(p, near)
 		if !ok {
 			if at := e.find(p); at >= 0 {

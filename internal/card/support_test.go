@@ -167,3 +167,11 @@ func TestOwnerThatIsThePetIsDropped(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDropsRepeatedPieces(t *testing.T) {
+	ev := newEvidence([]Line{{Text: "Опять кашель появился, и отёк глаза."}})
+	got, _ := ev.check("кашель, отёк глаза; кашель, отёк глаза; кашель", []int{0}, true)
+	if got != "кашель, отёк глаза" {
+		t.Fatalf("kept %q", got)
+	}
+}
