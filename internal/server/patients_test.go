@@ -124,30 +124,21 @@ func (a *api) lastPatient() *card.Patient {
 	return p
 }
 
-func TestANewPatientBecomesFindableAfterTheirFirstCard(t *testing.T) {
+func TestSearchOffersOnlyVetManagerPatients(t *testing.T) {
 	a := newAPI(t, 1<<20)
 	token, _ := a.login("admin", testPassword)
 	id := a.recorded(token)
 
-	// The card named the cat, so the recording now has a patient of its own.
+	// The card named the cat, so the recording has a patient of its own...
 	_, detail := a.getJSON(token, "/v1/appointments/"+id)
 	if detail["patient_id"] == nil || detail["use_history"] != true {
 		t.Fatalf("detail: %v", detail)
 	}
+	// ...but the search offers VetManager's patients only, and says it is not connected.
 	code, out := a.getJSON(token, "/v1/patients?query=мус")
 	items, _ := out["items"].([]any)
-	if code != http.StatusOK || len(items) != 1 {
+	if code != http.StatusOK || len(items) != 0 || out["vetmanager"] != "not_connected" {
 		t.Fatalf("search: %d %v", code, out)
-	}
-	hit := items[0].(map[string]any)
-	if hit["id"] != detail["patient_id"] || hit["name"] != "Муся" || hit["visits"] != float64(1) || hit["last_visit_at"] == nil {
-		t.Fatalf("hit: %v", hit)
-	}
-	if _, has := out["vetmanager"]; has {
-		t.Fatalf("no VetManager, nothing to report: %v", out)
-	}
-	if code, out := a.getJSON(token, "/v1/patients?query=барсик"); code != http.StatusOK || len(out["items"].([]any)) != 0 {
-		t.Fatalf("no such patient: %d %v", code, out)
 	}
 	if code, _ := a.getJSON("", "/v1/patients"); code != http.StatusUnauthorized {
 		t.Fatalf("patients need a login: %d", code)
@@ -170,30 +161,30 @@ func TestChoosingAPatientGivesTheCardTheirHistory(t *testing.T) {
 	if code != http.StatusOK || out["card_regenerating"] != true || out["use_history"] != true {
 		t.Fatalf("choose: %d %v", code, out)
 	}
-	items := out["history"].(map[string]any)["items"].([]any)
-	if len(items) != 1 || items[0].(map[string]any)["appointment_id"] != first {
-		t.Fatalf("history: %v", out["history"])
+	// Aura's own earlier appointments are not used for now: only VetManager's
+	// cards make a history, and there is no VetManager here.
+	if h, _ := out["history"].(map[string]any); h != nil {
+		if items, _ := h["items"].([]any); len(items) != 0 {
+			t.Fatalf("history: %v", out["history"])
+		}
 	}
 	a.waitDone(token, second)
 	p := a.lastPatient()
-	if p == nil || p.History == nil || len(p.History.Items) != 1 || p.History.Items[0].AppointmentID != first {
-		t.Fatalf("the card was made without the history: %+v", p)
+	if p == nil || p.Name != "Муся" || (p.History != nil && len(p.History.Items) != 0) {
+		t.Fatalf("the card was made without the patient, or with Aura's history: %+v", p)
 	}
 	_, detail := a.getJSON(token, "/v1/appointments/"+second)
-	if detail["patient_id"] != patientID || detail["history"] == nil {
+	if detail["patient_id"] != patientID {
 		t.Fatalf("detail: %v", detail)
 	}
 
-	// Switched off: the same patient, no history, a new card.
+	// Switched off: the history was empty anyway, so the card stays as it is.
 	before := a.cards.calls.Load()
 	code, out = a.sendJSON(http.MethodPut, token, "/v1/appointments/"+second+"/patient", `{"id":"`+patientID+`","use_history":false}`)
-	if code != http.StatusOK || out["use_history"] != false || out["history"] != nil || out["card_regenerating"] != true {
+	if code != http.StatusOK || out["use_history"] != false || out["history"] != nil {
 		t.Fatalf("switch off: %d %v", code, out)
 	}
 	a.waitDone(token, second)
-	if a.cards.calls.Load() != before+1 {
-		t.Fatalf("one new card expected, calls %d -> %d", before, a.cards.calls.Load())
-	}
 	if p := a.lastPatient(); p == nil || p.History != nil || p.Name != "Муся" {
 		t.Fatalf("the header stays, the history goes: %+v", p)
 	}
@@ -337,10 +328,10 @@ func TestVetManagerPatientsJoinTheSearchAndTheirHistory(t *testing.T) {
 		t.Fatalf("snapshot: %v", snap)
 	}
 
-	// The pet is the clinic's patient now: found once, not twice.
+	// The search still offers the pet as VetManager has it, once.
 	_, out = a.getJSON(token, "/v1/patients?query=Иванова")
 	items = out["items"].([]any)
-	if len(items) != 1 || items[0].(map[string]any)["id"] != d1["patient_id"] {
+	if len(items) != 1 || items[0].(map[string]any)["vm_pet_id"] != float64(55) {
 		t.Fatalf("search after picking: %v", out)
 	}
 
@@ -366,7 +357,7 @@ func TestVetManagerPatientsJoinTheSearchAndTheirHistory(t *testing.T) {
 		t.Fatalf("create while VetManager is down: %d %v", code, out)
 	}
 	code, out = a.getJSON(token, "/v1/patients?query=Иванова")
-	if code != http.StatusOK || out["vetmanager"] != "unavailable" || len(out["items"].([]any)) != 1 {
+	if code != http.StatusOK || out["vetmanager"] != "unavailable" || len(out["items"].([]any)) != 0 {
 		t.Fatalf("search while VetManager is down: %d %v", code, out)
 	}
 	code, out = a.sendJSON(http.MethodPut, token, "/v1/appointments/"+recorded+"/patient", `{"vm_pet_id":77}`)

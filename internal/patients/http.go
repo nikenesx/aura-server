@@ -37,7 +37,6 @@ func (h *Handler) Routes(r chi.Router) {
 }
 
 const (
-	searchLimit = 20
 	vmSearchMin = 2
 	vmSearchMax = 100
 )
@@ -67,24 +66,8 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusBadRequest, "query is too long")
 		return
 	}
-	limit := searchLimit
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 {
-		limit = min(n, 50)
-	}
-
-	hits, err := h.svc.db.SearchPatients(r.Context(), user.ClinicID, query, limit)
-	if err != nil {
-		slog.Error("search patients", "error", err)
-		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	items := make([]hitView, 0, len(hits))
-	for _, p := range hits {
-		items = append(items, hitView{
-			ID: p.ID, VMPetID: p.VMPetID, Name: p.Name, Species: p.Species, Breed: p.Breed, OwnerName: p.OwnerName,
-			Visits: p.Visits, LastVisitAt: p.LastVisit,
-		})
-	}
+	// Patients come from VetManager only: Aura's own are not offered for now.
+	items := []hitView{}
 
 	resp := map[string]any{}
 	if query == "" || utf8.RuneCountInString(query) >= vmSearchMin {
@@ -101,19 +84,10 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 		}
 		switch {
 		case err == nil:
-			// Pets already among the clinic's patients, in this doctor's VetManager account, are not offered twice.
-			known := map[int64]bool{}
-			for _, p := range hits {
-				if p.VMPetID != nil && p.VMDomain == domain {
-					known[*p.VMPetID] = true
-				}
-			}
-			for _, f := range found {
-				if f.VMPetID != nil && !known[*f.VMPetID] {
-					items = append(items, f)
-				}
-			}
+			_ = domain
+			items = append(items, found...)
 		case errors.Is(err, vetmanager.ErrNotConnected):
+			resp["vetmanager"] = "not_connected"
 		default:
 			slog.Warn("search patients: vetmanager did not answer", "error", err)
 			resp["vetmanager"] = "unavailable"
@@ -122,7 +96,7 @@ func (h *Handler) Search(w http.ResponseWriter, r *http.Request) {
 	resp["items"] = items
 
 	// What was typed may be a person's name: only how much was found is logged.
-	err = h.audit.Audit(context.WithoutCancel(r.Context()), store.Event{
+	err := h.audit.Audit(context.WithoutCancel(r.Context()), store.Event{
 		ClinicID: user.ClinicID, UserID: user.ID, Action: "patient_search", EntityType: "clinic",
 		EntityID: user.ClinicID, IP: httpx.ClientIP(r), Details: map[string]any{"results": len(items)},
 	})
@@ -217,6 +191,8 @@ func (h *Handler) Visits(w http.ResponseWriter, r *http.Request) {
 	}
 	if partial {
 		resp["vetmanager"] = "unavailable"
+	} else if _, err := h.svc.client(r.Context(), user.ClinicID, user.ID); errors.Is(err, vetmanager.ErrNotConnected) {
+		resp["vetmanager"] = "not_connected"
 	}
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }

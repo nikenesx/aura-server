@@ -24,7 +24,6 @@ import (
 // What goes into one history: the last few appointments from each source, and
 // a size the prompt can afford (about 2,500 tokens of Russian text).
 const (
-	auraItems    = 3
 	vmItems      = 5
 	budgetRunes  = 7500
 	historyReach = 2 * time.Second
@@ -144,22 +143,8 @@ func (s *Service) History(ctx context.Context, userID string, p store.Patient, b
 	if keys != nil {
 		return s.chosenHistory(ctx, userID, p, before, keys)
 	}
-	earlier, err := s.db.PatientAppointments(ctx, p.ID, before, auraItems)
-	if err != nil {
-		return nil, err
-	}
+	// Only VetManager's cards: Aura's own appointments are not used for now.
 	h := &card.History{}
-	days := map[string]bool{}
-	for _, a := range earlier {
-		c, err := card.Decode(a.Card)
-		if err != nil {
-			slog.Warn("history: stored card is unreadable; skipped", "id", a.ID, "error", err)
-			continue
-		}
-		h.Items = append(h.Items, card.HistoryFromCard(c, a.ID, a.CreatedAt))
-		days[day(a.CreatedAt)] = true
-	}
-
 	if p.VMPetID != nil {
 		cards, err := s.vmHistory(ctx, userID, p, before)
 		switch {
@@ -170,10 +155,7 @@ func (s *Service) History(ctx context.Context, userID string, p store.Patient, b
 			h.Partial = true
 		default:
 			for _, it := range cards {
-				// An appointment made in Aura may also be in VetManager: once is enough.
-				if !days[day(it.At)] {
-					h.Items = append(h.Items, it)
-				}
+				h.Items = append(h.Items, it)
 			}
 		}
 	}
@@ -339,21 +321,6 @@ func (s *Service) Visits(ctx context.Context, clinicID, userID string, p *store.
 	vmPatient := store.Patient{ClinicID: clinicID}
 	if p != nil {
 		vmPatient = *p
-		earlier, err := s.db.PatientAppointments(ctx, p.ID, now.Add(time.Minute), 50)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, a := range earlier {
-			if a.CreatedAt.Before(since) {
-				continue
-			}
-			c, err := card.Decode(a.Card)
-			if err != nil {
-				continue
-			}
-			it := card.HistoryFromCard(c, a.ID, a.CreatedAt)
-			visits = append(visits, Visit{Key: "aura:" + a.ID, Source: card.HistoryAura, At: a.CreatedAt, Title: visitTitle(it), Note: it.Complaints})
-		}
 	}
 	if vmPatient.VMPetID == nil && vmPetID != 0 {
 		c, err := s.client(ctx, clinicID, userID)
@@ -397,21 +364,6 @@ func (s *Service) chosenHistory(ctx context.Context, userID string, p store.Pati
 	want := map[string]bool{}
 	for _, k := range keys {
 		want[k] = true
-	}
-	earlier, err := s.db.PatientAppointments(ctx, p.ID, before, 100)
-	if err != nil {
-		return nil, err
-	}
-	for _, a := range earlier {
-		if !want["aura:"+a.ID] {
-			continue
-		}
-		c, err := card.Decode(a.Card)
-		if err != nil {
-			slog.Warn("history: stored card is unreadable; skipped", "id", a.ID, "error", err)
-			continue
-		}
-		h.Items = append(h.Items, card.HistoryFromCard(c, a.ID, a.CreatedAt))
 	}
 	wantVM := false
 	for k := range want {

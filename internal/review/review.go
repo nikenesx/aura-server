@@ -12,7 +12,6 @@ import (
 	"github.com/nikenesx/aura-server/internal/llm"
 )
 
-
 // Model is the part of llm.Client the generator needs.
 type Model = card.Model
 

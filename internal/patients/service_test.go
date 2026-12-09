@@ -134,7 +134,7 @@ const medcards = `{"success":true,"data":{"totalCount":3,"medicalcards":[
  {"id":2,"date_create":"2026-11-20 10:00:00","description":"дубль приёма в Aura","diagnos_text":"Гастрит"},
  {"id":3,"date_create":"2026-12-09 10:00:00","description":"позже, чем текущий приём","diagnos_text":"Будущее"}]}}`
 
-func TestHistoryJoinsAuraAndVetManagerNewestFirst(t *testing.T) {
+func TestHistoryIsVetManagerOnlyNewestFirst(t *testing.T) {
 	pet := int64(55)
 	p := store.Patient{ID: "p1", ClinicID: "c1", Name: "Муся", VMPetID: &pet}
 	db := &fakeStore{appointment: []store.Appointment{
@@ -151,15 +151,14 @@ func TestHistoryJoinsAuraAndVetManagerNewestFirst(t *testing.T) {
 	for _, it := range h.Items {
 		ids = append(ids, it.Source+":"+it.AppointmentID+it.At.Format("-01-02"))
 	}
-	// The VetManager entry of 20 Nov is the Aura appointment of the same day, and
-	// the one of 9 Dec is after this appointment: both are left out.
-	if want := "aura:a2-11-20 aura:a1-10-01 vetmanager:-05-01"; strings.Join(ids, " ") != want {
+	// Aura's own appointments are not used; the card of 9 Dec is after this appointment.
+	if want := "vetmanager:-11-20 vetmanager:-05-01"; strings.Join(ids, " ") != want {
 		t.Fatalf("items = %v, want %s", ids, want)
 	}
 	if h.Partial {
 		t.Error("nothing was missing")
 	}
-	if h.Items[0].Weight != "4,2 кг" || h.Items[0].Diagnosis != "гастрит" || h.Items[2].Weight != "4 кг" || h.Items[2].Note != "Плановый осмотр" {
+	if h.Items[0].Diagnosis != "Гастрит" || h.Items[1].Weight != "4 кг" || h.Items[1].Note != "Плановый осмотр" {
 		t.Errorf("digests: %+v", h.Items)
 	}
 }
@@ -170,7 +169,7 @@ func TestHistoryWithoutVetManagerIsNotPartial(t *testing.T) {
 	db := &fakeStore{appointment: []store.Appointment{{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")}}}
 	for name, vm := range map[string]VM{"not connected": fakeVM{err: vetmanager.ErrNotConnected}, "no integration": nil} {
 		h, err := NewService(db, vm).History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
-		if err != nil || len(h.Items) != 1 || h.Partial {
+		if err != nil || len(h.Items) != 0 || h.Partial {
 			t.Errorf("%s: %+v, %v", name, h, err)
 		}
 	}
@@ -182,8 +181,8 @@ func TestHistoryIsPartialWhenVetManagerFails(t *testing.T) {
 	db := &fakeStore{appointment: []store.Appointment{{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")}}}
 	svc := NewService(db, fakeVM{c: vmServer(t, nil)}) // every route answers 404
 	h, err := svc.History(context.Background(), "u1", p, ts("2026-12-08 12:00"), nil)
-	if err != nil || len(h.Items) != 1 || !h.Partial {
-		t.Fatalf("Aura's part must survive: %+v, %v", h, err)
+	if err != nil || len(h.Items) != 0 || !h.Partial {
+		t.Fatalf("a failing VetManager marks the history partial: %+v, %v", h, err)
 	}
 }
 
@@ -269,21 +268,19 @@ func TestSnapshot(t *testing.T) {
 }
 
 func TestHistoryForCardKeepsTheSnapshot(t *testing.T) {
-	p := store.Patient{ID: "p1", ClinicID: "c1", Name: "Муся"}
-	db := &fakeStore{
-		patients:    map[string]store.Patient{"p1": p},
-		appointment: []store.Appointment{{ID: "a1", CreatedAt: ts("2026-10-01 09:00"), Card: cardJSON(t, "кашель", "бронхит", "")}},
-	}
-	svc := NewService(db, nil)
+	pet := int64(55)
+	p := store.Patient{ID: "p1", ClinicID: "c1", Name: "Муся", VMPetID: &pet}
+	db := &fakeStore{patients: map[string]store.Patient{"p1": p}}
+	svc := NewService(db, fakeVM{c: vmServer(t, map[string]string{"/rest/api/MedicalCards": medcards})})
 	pid := "p1"
 	a := store.Appointment{ID: "now", ClinicID: "c1", PatientID: &pid, CreatedAt: ts("2026-12-08 12:00")}
 
 	h, err := svc.HistoryForCard(context.Background(), a)
-	if err != nil || len(h.Items) != 1 || len(db.saved["now"]) == 0 {
+	if err != nil || len(h.Items) != 2 || len(db.saved["now"]) == 0 {
 		t.Fatalf("%+v, %v, saved %v", h, err, db.saved)
 	}
 	var back card.History
-	if err := json.Unmarshal(db.saved["now"], &back); err != nil || back.Items[0].Diagnosis != "бронхит" {
+	if err := json.Unmarshal(db.saved["now"], &back); err != nil || back.Items[0].Diagnosis != "Гастрит" {
 		t.Fatalf("saved snapshot: %s", db.saved["now"])
 	}
 
@@ -337,7 +334,7 @@ func TestHistoryIsMadeOfTheTickedAppointmentsOnly(t *testing.T) {
 	svc := NewService(db, fakeVM{c: vmServer(t, map[string]string{"/rest/api/MedicalCards": medcards})})
 	before := ts("2026-12-08 12:00")
 
-	h, err := svc.History(context.Background(), "u1", p, before, []string{"aura:a1", "vm:2"})
+	h, err := svc.History(context.Background(), "u1", p, before, []string{"aura:a1", "vm:2"}) // aura keys are ignored
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +342,7 @@ func TestHistoryIsMadeOfTheTickedAppointmentsOnly(t *testing.T) {
 	for _, it := range h.Items {
 		ids = append(ids, it.Source+":"+it.At.Format("01-02"))
 	}
-	if want := "vetmanager:11-20 aura:10-01"; strings.Join(ids, " ") != want {
+	if want := "vetmanager:11-20"; strings.Join(ids, " ") != want {
 		t.Fatalf("items = %v, want %s", ids, want)
 	}
 	// Nothing ticked is no history, however much there is.
