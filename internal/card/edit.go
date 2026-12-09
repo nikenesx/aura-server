@@ -24,9 +24,10 @@ type Edit struct {
 	// kept as sent; otherwise the text is rendered from the fields.
 	Text       string `json:"text"`
 	TextEdited bool   `json:"text_edited"`
-	// The recommendations' own text, the same way.
+	// The recommendations' own text, the same way. An app older than the
+	// recommendations sends neither: then the stored ones stay (nil).
 	RecommendationsText   string `json:"recommendations_text"`
-	RecommendationsEdited bool   `json:"recommendations_edited"`
+	RecommendationsEdited *bool  `json:"recommendations_edited"`
 }
 
 type EditField struct {
@@ -95,7 +96,10 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 	} else {
 		out.Text = render(out)
 	}
-	if edit.RecommendationsEdited && strings.TrimSpace(edit.RecommendationsText) != "" {
+	switch {
+	case edit.RecommendationsEdited == nil:
+		out.RecommendationsText, out.RecommendationsEdited = base.RecommendationsText, base.RecommendationsEdited
+	case *edit.RecommendationsEdited && strings.TrimSpace(edit.RecommendationsText) != "":
 		out.RecommendationsText, out.RecommendationsEdited = strings.TrimRight(edit.RecommendationsText, " \t\r\n"), true
 	}
 	return out, true

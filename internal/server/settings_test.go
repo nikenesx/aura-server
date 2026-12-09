@@ -201,8 +201,13 @@ func TestRecommendationsText(t *testing.T) {
 	if code != http.StatusOK || got["status"] != "no_template" || !strings.Contains(got["text"].(string), "Муся") || layout.calls.Load() != calls {
 		t.Fatalf("no template: %d %v", code, got)
 	}
-	// An edit sent without the recommendations drops them back to the fields.
+	// An app older than the recommendations sends an edit without them: the doctor's stay.
 	resp, saved = a.do(http.MethodPut, base+"/card", token, strings.NewReader(`{"sections":[]}`), nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(saved), `"recommendations_text":"Свои рекомендации"`) {
+		t.Fatalf("kept from an older app: %d %s", resp.StatusCode, saved)
+	}
+	// Said not edited: dropped back to the fields.
+	resp, saved = a.do(http.MethodPut, base+"/card", token, strings.NewReader(`{"sections":[],"recommendations_text":"","recommendations_edited":false}`), nil)
 	if resp.StatusCode != http.StatusOK || strings.Contains(string(saved), "recommendations_text") {
 		t.Fatalf("reset: %d %s", resp.StatusCode, saved)
 	}
