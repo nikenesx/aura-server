@@ -97,3 +97,68 @@ func TestRecommendationsTemplateAndText(t *testing.T) {
 		t.Fatalf("the card's laid-out text is apart: %v", err)
 	}
 }
+
+func TestCardTemplates(t *testing.T) {
+	e := storetest.New(t)
+	u := e.AddUser(t, "anna")
+	if _, err := e.DB.CardTemplateFor(ctx, u.ClinicID, nil); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("none yet: %v", err)
+	}
+	first, err := e.DB.CreateCardTemplate(ctx, u.ClinicID, u.ID, "Общий", "А")
+	if err != nil || !first.IsDefault || first.UpdatedByName != "anna" {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := e.DB.CreateCardTemplate(ctx, u.ClinicID, u.ID, "Гастро", "Б")
+	if err != nil || second.IsDefault {
+		t.Fatalf("second: %+v %v", second, err)
+	}
+	if _, err := e.DB.CreateCardTemplate(ctx, u.ClinicID, u.ID, " ", "Б"); !errors.Is(err, store.ErrInvalid) {
+		t.Fatalf("empty label: %v", err)
+	}
+	// The chosen one, or the default when the id is not the clinic's.
+	if got, _ := e.DB.CardTemplateFor(ctx, u.ClinicID, &second.ID); got.ID != second.ID {
+		t.Fatalf("chosen: %+v", got)
+	}
+	stranger := store.NewID()
+	if got, _ := e.DB.CardTemplateFor(ctx, u.ClinicID, &stranger); got.ID != first.ID {
+		t.Fatalf("fallback: %+v", got)
+	}
+	// One default at a time.
+	if err := e.DB.UpdateCardTemplate(ctx, u.ClinicID, u.ID, second.ID, "Гастро", "Б2", true); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := e.DB.CardTemplates(ctx, u.ClinicID)
+	if len(list) != 2 || list[0].ID != second.ID || !list[0].IsDefault || list[1].IsDefault || list[0].Body != "Б2" {
+		t.Fatalf("list: %+v", list)
+	}
+	// The default deleted: the other takes its place; an appointment of it goes back to the default.
+	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
+	if err := e.DB.SetAppointmentCardTemplate(ctx, u.ClinicID, id, &second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.DB.Appointment(ctx, id, ""); a.CardTemplateID == nil || *a.CardTemplateID != second.ID {
+		t.Fatalf("chosen for the appointment: %v", a.CardTemplateID)
+	}
+	if err := e.DB.DeleteCardTemplate(ctx, u.ClinicID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := e.DB.Appointment(ctx, id, ""); a.CardTemplateID != nil {
+		t.Fatalf("a deleted template is forgotten: %v", *a.CardTemplateID)
+	}
+	if got, _ := e.DB.CardTemplateFor(ctx, u.ClinicID, nil); got.ID != first.ID || !got.IsDefault {
+		t.Fatalf("new default: %+v", got)
+	}
+	// The legacy setter edits the default and removes it with an empty text.
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, "НОВЫЙ"); err != nil {
+		t.Fatal(err)
+	}
+	if cs, _ := e.DB.ClinicSettings(ctx, u.ClinicID); cs.CardTemplate != "НОВЫЙ" {
+		t.Fatalf("legacy: %+v", cs)
+	}
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := e.DB.CardTemplates(ctx, u.ClinicID); len(list) != 0 {
+		t.Fatalf("removed: %+v", list)
+	}
+}

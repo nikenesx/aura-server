@@ -51,6 +51,9 @@ type detailView struct {
 	// HistoryKeys are the earlier appointments the doctor ticked; null when they were never asked.
 	HistoryKeys []string        `json:"history_keys"`
 	History     json.RawMessage `json:"history"`
+	// CardTemplateID is the clinic's card template chosen for the final card;
+	// null: the default one.
+	CardTemplateID *string `json:"card_template_id"`
 	// Review is the state of the card review, null when none was asked for.
 	Review *reviewBadge `json:"review"`
 }
@@ -78,6 +81,8 @@ func detail(a store.Appointment) detailView {
 		UseHistory:  !a.HistoryOff,
 		HistoryKeys: a.HistoryKeys,
 		History:     orNull(a.History),
+
+		CardTemplateID: a.CardTemplateID,
 	}
 }
 

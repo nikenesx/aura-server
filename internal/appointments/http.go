@@ -50,6 +50,8 @@ type Store interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	TemplateText(ctx context.Context, appointmentID string) (hash, text string, err error)
 	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+	CardTemplateFor(ctx context.Context, clinicID string, id *string) (store.CardTemplate, error)
+	SetAppointmentCardTemplate(ctx context.Context, clinicID, appointmentID string, templateID *string) error
 	RecommendationsText(ctx context.Context, appointmentID string) (hash, text string, err error)
 	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
 }
@@ -132,6 +134,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Post("/v1/appointments/{id}/card/regenerate", h.Regenerate)
 	r.Post("/v1/appointments/{id}/template-text", h.TemplateText)
 	r.Post("/v1/appointments/{id}/recommendations-text", h.RecommendationsText)
+	r.Put("/v1/appointments/{id}/card-template", h.SetCardTemplate)
 	r.Post("/v1/appointments/{id}/review", h.RequestReview)
 	r.Get("/v1/appointments/{id}/review", h.GetReview)
 	r.Get("/v1/appointments/{id}/audio", h.Audio)
@@ -202,6 +205,9 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		// HistoryKeys are the earlier appointments the doctor ticked, "aura:<id>"
 		// or "vm:<id>"; [] for none, omitted for the latest ones (older apps).
 		HistoryKeys *[]string `json:"history_keys"`
+		// CardTemplateID is the clinic's card template for the final card;
+		// omitted: the default one.
+		CardTemplateID *string `json:"card_template_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"filename\", \"size_bytes\"}")
@@ -269,6 +275,9 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		HistoryOff:  req.UseHistory != nil && !*req.UseHistory,
 		HistoryKeys: cleanKeys(req.HistoryKeys),
 	}
+	if req.CardTemplateID != nil && validUUID(*req.CardTemplateID) {
+		appt.CardTemplateID = req.CardTemplateID
+	}
 	if patient != nil {
 		snap, err := json.Marshal(patients.Snapshot(*patient))
 		if err != nil {
@@ -317,6 +326,9 @@ func (h *Handler) SetPatient(w http.ResponseWriter, r *http.Request) {
 		UseHistory *bool `json:"use_history"`
 		// HistoryKeys omitted keeps the appointment's current choice.
 		HistoryKeys *[]string `json:"history_keys"`
+		// CardTemplateID is the clinic's card template for the final card;
+		// omitted: the default one.
+		CardTemplateID *string `json:"card_template_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"id\"} or {\"vm_pet_id\"} of a patient, or {} for none; \"use_history\" is optional")

@@ -67,6 +67,9 @@ type Appointment struct {
 	// HistoryKeys are the earlier appointments the doctor ticked ("aura:<id>",
 	// "vm:<id>"); nil when they were never asked, an empty list for none.
 	HistoryKeys []string
+	// CardTemplateID is the clinic's card template the final card is laid out
+	// by; nil: the default one.
+	CardTemplateID *string
 	// Patient is the header snapshot of the patient taken when the appointment
 	// was linked, and History what the card and the review were made with
 	// (content table; nil in the history list).
@@ -78,7 +81,7 @@ type Appointment struct {
 const appointmentColumns = `a.id, a.clinic_id, a.user_id, a.created_at, a.updated_at, a.filename, a.audio_key, a.audio_bytes,
 	COALESCE(a.duration_sec, 0), a.status, a.progress, a.error, %s, a.card_edited_at, a.card_error,
 	COALESCE(a.upload_id, ''), a.content_type, COALESCE(a.pet_name, ''), COALESCE(a.species, ''),
-	COALESCE(a.owner_name, ''), COALESCE(a.diagnosis, ''), a.patient_id, a.history_off, a.history_keys`
+	COALESCE(a.owner_name, ''), COALESCE(a.diagnosis, ''), a.patient_id, a.history_off, a.history_keys, a.card_template_id`
 
 const (
 	withContent = `c.transcript, c.roles, c.waveform, c.card_generated, c.card, c.patient, c.history`
@@ -98,7 +101,7 @@ func scanAppointment(row pgx.Row) (Appointment, error) {
 		&a.DurationSec, &status, &a.Progress, &a.Error,
 		&a.Transcript, &a.Roles, &a.Waveform, &a.CardGenerated, &a.Card, &a.Patient, &a.History,
 		&a.CardEditedAt, &a.CardError, &a.UploadID, &a.ContentType, &a.PetName, &a.Species, &a.OwnerName, &a.Diagnosis,
-		&a.PatientID, &a.HistoryOff, &a.HistoryKeys)
+		&a.PatientID, &a.HistoryOff, &a.HistoryKeys, &a.CardTemplateID)
 	if err != nil {
 		return Appointment{}, mapErr(err)
 	}
@@ -142,10 +145,12 @@ func (s *DB) CreateAppointment(ctx context.Context, a Appointment) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx,
 			`INSERT INTO appointments (id, clinic_id, user_id, created_at, updated_at, filename, audio_key, audio_bytes,
-			                           status, progress, upload_id, content_type, patient_id, history_off, history_keys)
-			 VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13)`,
+			                           status, progress, upload_id, content_type, patient_id, history_off, history_keys,
+			                           card_template_id)
+			 VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13,
+			         (SELECT id FROM card_templates WHERE clinic_id = $2 AND id = $14))`,
 			a.ID, a.ClinicID, a.UserID, a.CreatedAt, a.Filename, a.AudioKey, a.AudioBytes, string(a.Status), uploadID, a.ContentType,
-			a.PatientID, a.HistoryOff, a.HistoryKeys)
+			a.PatientID, a.HistoryOff, a.HistoryKeys, a.CardTemplateID)
 		if err != nil {
 			return mapErr(err)
 		}

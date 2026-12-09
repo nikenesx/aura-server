@@ -34,34 +34,51 @@ func JoinName(last, first string) string {
 }
 
 // ClinicSettings reads the clinic's settings; a clinic that never set anything
-// has the zero value.
+// has the zero value. CardTemplate is the clinic's default card template (the
+// templates themselves are in CardTemplates).
 func (s *DB) ClinicSettings(ctx context.Context, clinicID string) (ClinicSettings, error) {
 	var cs ClinicSettings
 	if !validID(clinicID) {
 		return cs, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx,
-		`SELECT cs.card_template, cs.recommendations_template, cs.updated_at, COALESCE(u.display_name, '')
+		`SELECT cs.recommendations_template, cs.updated_at, COALESCE(u.display_name, '')
 		 FROM clinic_settings cs LEFT JOIN users u ON u.id = cs.updated_by
-		 WHERE cs.clinic_id = $1`, clinicID).Scan(&cs.CardTemplate, &cs.RecommendationsTemplate, &cs.UpdatedAt, &cs.UpdatedByName)
-	if err = mapErr(err); err == ErrNotFound {
-		return ClinicSettings{}, nil
+		 WHERE cs.clinic_id = $1`, clinicID).Scan(&cs.RecommendationsTemplate, &cs.UpdatedAt, &cs.UpdatedByName)
+	if err = mapErr(err); err != nil && err != ErrNotFound {
+		return ClinicSettings{}, err
 	}
-	return cs, err
+	switch t, err := s.CardTemplateFor(ctx, clinicID, nil); {
+	case err == nil:
+		cs.CardTemplate = t.Body
+		cs.UpdatedAt, cs.UpdatedByName = &t.UpdatedAt, t.UpdatedByName
+	case err != ErrNotFound:
+		return ClinicSettings{}, err
+	}
+	return cs, nil
 }
 
-// SetCardTemplate stores the clinic's card template; an empty one removes it.
+// SetCardTemplate is how apps before several templates change the clinic's
+// template: it changes the default one, adds it ("Общий") when there is none,
+// and an empty one removes it.
 func (s *DB) SetCardTemplate(ctx context.Context, clinicID, userID, template string) error {
 	if utf8.RuneCountInString(template) > MaxCardTemplate {
 		return ErrTooLong
 	}
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO clinic_settings (clinic_id, card_template, updated_by, updated_at)
-		 VALUES ($1, $2, $3, now())
-		 ON CONFLICT (clinic_id) DO UPDATE
-		 SET card_template = EXCLUDED.card_template, updated_by = EXCLUDED.updated_by, updated_at = now()`,
-		clinicID, template, userID)
-	return mapErr(err)
+	t, err := s.CardTemplateFor(ctx, clinicID, nil)
+	switch {
+	case err == ErrNotFound && template == "":
+		return nil
+	case err == ErrNotFound:
+		_, err = s.CreateCardTemplate(ctx, clinicID, userID, "Общий", template)
+		return err
+	case err != nil:
+		return err
+	case template == "":
+		return s.DeleteCardTemplate(ctx, clinicID, t.ID)
+	default:
+		return s.UpdateCardTemplate(ctx, clinicID, userID, t.ID, t.Label, template, false)
+	}
 }
 
 // SetRecommendationsTemplate stores the clinic's recommendations template; an

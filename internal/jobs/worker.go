@@ -113,6 +113,7 @@ type Templates interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
 	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
+	CardTemplateFor(ctx context.Context, clinicID string, id *string) (store.CardTemplate, error)
 }
 
 // Layouter lays a card's text out by a template.
@@ -596,6 +597,13 @@ func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, 
 		slog.Warn("read clinic template", "id", a.ID, "error", err)
 		return
 	}
+	cardTemplate := ""
+	switch t, err := w.templates.CardTemplateFor(ctx, a.ClinicID, a.CardTemplateID); {
+	case err == nil:
+		cardTemplate = t.Body
+	case !errors.Is(err, store.ErrNotFound):
+		slog.Warn("read card template", "id", a.ID, "error", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, layoutTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -617,7 +625,7 @@ func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, 
 		slog.Info("template done", "kind", kind, "id", a.ID, "seconds", time.Since(started).Seconds())
 	}
 	wg.Add(2)
-	go one("template", cs.CardTemplate, c.Text, w.templates.SaveTemplateText)
+	go one("template", cardTemplate, c.Text, w.templates.SaveTemplateText)
 	go one("recommendations", cs.RecommendationsTemplate, card.Render(c), w.templates.SaveRecommendationsText)
 	wg.Wait()
 }

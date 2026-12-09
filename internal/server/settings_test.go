@@ -207,3 +207,106 @@ func TestRecommendationsText(t *testing.T) {
 		t.Fatalf("reset: %d %s", resp.StatusCode, saved)
 	}
 }
+
+func TestSeveralCardTemplates(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	layout := &fakeLayout{}
+	a.handler.Layout = layout
+	token, _ := a.login("admin", testPassword)
+
+	// The template an older app saves becomes the default, labelled «Общий».
+	a.jsonDo(http.MethodPut, "/v1/settings/card-template", token, map[string]string{"template": "ОБЩИЙ\nЖалобы:"})
+	_, got := a.jsonDo(http.MethodGet, "/v1/settings", token, nil)
+	list := got["card_templates"].([]any)
+	if len(list) != 1 || list[0].(map[string]any)["label"] != "Общий" || list[0].(map[string]any)["is_default"] != true || got["card_template"] != "ОБЩИЙ\nЖалобы:" {
+		t.Fatalf("legacy template: %v", got)
+	}
+	general := list[0].(map[string]any)["id"].(string)
+
+	// A second one, with its own label.
+	if code, _ := a.jsonDo(http.MethodPost, "/v1/settings/card-templates", token, map[string]any{"label": " ", "text": "x"}); code != http.StatusBadRequest {
+		t.Fatalf("a label is required: %d", code)
+	}
+	code, got := a.jsonDo(http.MethodPost, "/v1/settings/card-templates", token, map[string]any{"label": "  Гастро  с дополнениями ", "text": "ГАСТРО\r\nРвота:\n"})
+	list = got["card_templates"].([]any)
+	if code != http.StatusOK || len(list) != 2 || list[1].(map[string]any)["label"] != "Гастро с дополнениями" || list[1].(map[string]any)["text"] != "ГАСТРО\nРвота:" || list[1].(map[string]any)["is_default"] != false {
+		t.Fatalf("second template: %d %v", code, got)
+	}
+	gastro := list[1].(map[string]any)["id"].(string)
+
+	// An appointment recorded with the second one is laid out by it.
+	id := a.recordedWith(token, gastro)
+	_, detail := a.getJSON(token, "/v1/appointments/"+id)
+	if detail["card_template_id"] != gastro {
+		t.Fatalf("detail: %v", detail["card_template_id"])
+	}
+	_, out := a.jsonDo(http.MethodPost, "/v1/appointments/"+id+"/template-text", token, nil)
+	if out["status"] != "ready" || !strings.HasPrefix(out["text"].(string), "ГАСТРО\n") || out["template_id"] != gastro {
+		t.Fatalf("by the chosen template: %v", out)
+	}
+	// Switched to another after it was made: laid out again by that one.
+	if code, out := a.jsonDo(http.MethodPut, "/v1/appointments/"+id+"/card-template", token, map[string]any{"id": general}); code != http.StatusOK || out["card_template_id"] != general {
+		t.Fatalf("switch: %d %v", code, out)
+	}
+	_, out = a.jsonDo(http.MethodPost, "/v1/appointments/"+id+"/template-text", token, nil)
+	if !strings.HasPrefix(out["text"].(string), "ОБЩИЙ\n") || out["template_id"] != general {
+		t.Fatalf("after the switch: %v", out)
+	}
+	if code, _ := a.jsonDo(http.MethodPut, "/v1/appointments/"+id+"/card-template", token, map[string]any{"id": "0198c0de-0000-7000-8000-000000000001"}); code != http.StatusNotFound {
+		t.Fatalf("someone else's template: %d", code)
+	}
+
+	// Made the default, then deleted: the other one is the default again.
+	code, got = a.jsonDo(http.MethodPut, "/v1/settings/card-templates/"+gastro, token, map[string]any{"label": "Гастро", "text": "ГАСТРО", "is_default": true})
+	list = got["card_templates"].([]any)
+	if code != http.StatusOK || list[0].(map[string]any)["id"] != gastro || list[0].(map[string]any)["is_default"] != true || list[1].(map[string]any)["is_default"] != false || got["card_template"] != "ГАСТРО" {
+		t.Fatalf("make default: %d %v", code, got)
+	}
+	code, got = a.jsonDo(http.MethodDelete, "/v1/settings/card-templates/"+gastro, token, nil)
+	list = got["card_templates"].([]any)
+	if code != http.StatusOK || len(list) != 1 || list[0].(map[string]any)["id"] != general || list[0].(map[string]any)["is_default"] != true {
+		t.Fatalf("delete: %d %v", code, got)
+	}
+	if code, _ := a.jsonDo(http.MethodDelete, "/v1/settings/card-templates/"+gastro, token, nil); code != http.StatusNotFound {
+		t.Fatalf("gone: %d", code)
+	}
+	// An appointment of a deleted template goes back to the default.
+	created := a.recordedWith(token, "")
+	_, out = a.jsonDo(http.MethodPost, "/v1/appointments/"+created+"/template-text", token, nil)
+	if out["template_id"] != general {
+		t.Fatalf("default: %v", out)
+	}
+	actions := strings.Join(a.auditActions(), ",")
+	for _, want := range []string{"card_template_create", "card_template_delete", "appointment_card_template"} {
+		if !strings.Contains(actions, want) {
+			t.Fatalf("audit lacks %s: %s", want, actions)
+		}
+	}
+}
+
+// recordedWith makes a finished appointment through the direct upload, with a
+// card template chosen ("" for none).
+func (a *api) recordedWith(token, templateID string) string {
+	a.t.Helper()
+	body := map[string]any{"filename": "visit.m4a", "size_bytes": 10}
+	if templateID != "" {
+		body["card_template_id"] = templateID
+	}
+	code, out := a.jsonDo(http.MethodPost, "/v1/appointments", token, body)
+	if code != http.StatusCreated {
+		a.t.Fatalf("create upload: %d %v", code, out)
+	}
+	id := out["id"].(string)
+	row, err := a.db.Appointment(context.Background(), id, "")
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	e1 := a.mem.PutPart(row.UploadID, 1, []byte("0123"))
+	e2 := a.mem.PutPart(row.UploadID, 2, []byte("4567"))
+	e3 := a.mem.PutPart(row.UploadID, 3, []byte("89"))
+	if code, out := a.jsonDo(http.MethodPost, "/v1/appointments/"+id+"/upload/complete", token, completeBody(e1, e2, e3)); code != http.StatusAccepted {
+		a.t.Fatalf("complete: %d %v", code, out)
+	}
+	a.waitDone(token, id)
+	return id
+}
