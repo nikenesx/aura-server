@@ -106,6 +106,13 @@ const maxSources = 12
 // --max-model-len together with the transcript.
 const cardMaxTokens = 8192
 
+// maxValueChars and maxItemChars cap one field and one list item: far longer
+// than any real one, far shorter than a loop.
+const (
+	maxValueChars = 1200
+	maxItemChars  = 400
+)
+
 // maxListItems caps a list field. On a long transcript the model sometimes
 // loops, repeating a list's items until max_tokens runs out; a real card has
 // far fewer.
@@ -292,7 +299,7 @@ func systemPrompt(t Template) string {
 
 Правила:
 1. Используй только то, что сказано в расшифровке. Ничего не добавляй от себя: ни препаратов, ни доз, ни исследований, ни диагнозов, ни заболеваний для исключения, ни прогноза, ни предупреждений. Если врач не произнёс диагноз, прогноз или дифференциальный диагноз — поле пустое.
-2. Отрицательные находки («нет признаков …», «без патологии», «норма») пиши, только если так сказали вслух. Того, о чём не говорили, в карте нет совсем: не пиши, что этого «нет».
+2. Записывай то, что сказано и обнаружено. «Нет …», «без патологии», «норма» — только если врач сказал это вслух. Не составляй списков того, чего не было, и не повторяй одно и то же.
 3. Если сведений для поля нет, ставь value: null, а для списка — пустой список. Особенно это касается Ф.И.О. владельца, породы, возраста, веса и температуры: их часто не произносят вслух, и догадки здесь недопустимы.
 4. Каждое заполненное поле обязано ссылаться на фразы расшифровки, где это сказано. Проверка сверяет слова значения со словами этих фраз: что в них не сказано, отбрасывается.
 5. Пиши кратко, короткими фразами, словами врача и владельца: без кавычек и цитат реплик целиком, без вопросов, без разговорных слов («ну», «вот», «э-э», «так»). Не заменяй сказанное медицинскими терминами и названиями, которых не было в разговоре. Числа пиши цифрами.
@@ -399,9 +406,12 @@ func responseSchema(t Template, speakers []string, known map[string]string) map[
 	sources := map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "maxItems": maxSources}
 	// The value comes before its sources: write first, then cite.
 	var item, value orderedProps
-	item.set("text", map[string]any{"type": "string"})
+	item.set("text", map[string]any{"type": "string", "maxLength": maxItemChars})
 	item.set("sources", sources)
-	value.set("value", map[string]any{"type": []string{"string", "null"}})
+	// maxLength stops a reply that loops ("не было …, не было …") before it
+	// eats the whole token budget: an hour-long appointment's anamnesis ran
+	// to 8,000 tokens of one repeated phrase.
+	value.set("value", map[string]any{"type": []string{"string", "null"}, "maxLength": maxValueChars})
 	value.set("sources", sources)
 
 	var roles orderedProps
