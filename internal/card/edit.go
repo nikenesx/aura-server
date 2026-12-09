@@ -24,6 +24,9 @@ type Edit struct {
 	// kept as sent; otherwise the text is rendered from the fields.
 	Text       string `json:"text"`
 	TextEdited bool   `json:"text_edited"`
+	// The recommendations' own text, the same way.
+	RecommendationsText   string `json:"recommendations_text"`
+	RecommendationsEdited bool   `json:"recommendations_edited"`
 }
 
 type EditField struct {
@@ -92,6 +95,9 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 	} else {
 		out.Text = render(out)
 	}
+	if edit.RecommendationsEdited && strings.TrimSpace(edit.RecommendationsText) != "" {
+		out.RecommendationsText, out.RecommendationsEdited = strings.TrimRight(edit.RecommendationsText, " \t\r\n"), true
+	}
 	return out, true
 }
 
@@ -103,6 +109,8 @@ func Decode(raw []byte) (*Card, error) {
 		Roles      map[string]string `json:"roles"`
 		Text       string            `json:"text"`
 		TextEdited bool              `json:"text_edited"`
+		RecsText   string            `json:"recommendations_text"`
+		RecsEdited bool              `json:"recommendations_edited"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, err
@@ -137,6 +145,9 @@ func Decode(raw []byte) (*Card, error) {
 		c.Text, c.TextEdited = head.Text, true
 	} else {
 		c.Text = render(c)
+	}
+	if head.RecsEdited {
+		c.RecommendationsText, c.RecommendationsEdited = head.RecsText, true
 	}
 	return c, nil
 }

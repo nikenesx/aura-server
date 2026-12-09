@@ -70,3 +70,30 @@ func TestTemplateTextKeptPerAppointment(t *testing.T) {
 		t.Fatalf("kept: %q %q %v", h, text, err)
 	}
 }
+
+func TestRecommendationsTemplateAndText(t *testing.T) {
+	e := storetest.New(t)
+	u := e.AddUser(t, "anna")
+	if err := e.DB.SetRecommendationsTemplate(ctx, u.ClinicID, u.ID, "Памятка"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.DB.SetCardTemplate(ctx, u.ClinicID, u.ID, "Карта"); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := e.DB.ClinicSettings(ctx, u.ClinicID)
+	if err != nil || cs.RecommendationsTemplate != "Памятка" || cs.CardTemplate != "Карта" {
+		t.Fatalf("settings: %+v %v", cs, err)
+	}
+	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
+	if _, _, err := e.DB.RecommendationsText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("none yet: %v", err)
+	}
+	_ = e.DB.SaveRecommendationsText(ctx, id, "h1", "one")
+	_ = e.DB.SaveRecommendationsText(ctx, id, "h2", "two")
+	if h, text, err := e.DB.RecommendationsText(ctx, id); err != nil || h != "h2" || text != "two" {
+		t.Fatalf("kept: %q %q %v", h, text, err)
+	}
+	if _, _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the card's laid-out text is apart: %v", err)
+	}
+}

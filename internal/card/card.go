@@ -31,6 +31,11 @@ type Card struct {
 	// doctor's own wording and field edits leave it alone.
 	Text       string `json:"text"`
 	TextEdited bool   `json:"text_edited,omitempty"`
+	// RecommendationsText is the doctor's own wording of the recommendations
+	// for the owner, kept only once they edited it (RecommendationsEdited);
+	// otherwise the recommendations are laid out from the fields.
+	RecommendationsText   string `json:"recommendations_text,omitempty"`
+	RecommendationsEdited bool   `json:"recommendations_edited,omitempty"`
 }
 
 type SectionValue struct {
@@ -652,6 +657,10 @@ func cleanSources(in []int, n int) []int {
 	slices.Sort(out)
 	return out
 }
+
+// Render is the card laid out like the printed form, from its fields only: the
+// doctor's hand-written text does not count.
+func Render(c *Card) string { return render(c) }
 
 func render(c *Card) string {
 	var blocks []string

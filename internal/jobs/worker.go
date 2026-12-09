@@ -112,6 +112,7 @@ type Patients interface {
 type Templates interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
 }
 
 // Layouter lays a card's text out by a template.
@@ -579,36 +580,46 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
-	w.layOut(ctx, a, c.Text, card.TranscriptLines(lines, roles))
+	w.layOut(ctx, a, c, card.TranscriptLines(lines, roles))
 	return nil
 }
 
-// layOut prepares the card by the clinic's template. A failure only costs the
-// head start: the desktop asks again when the doctor opens the appointment.
-func (w *Worker) layOut(ctx context.Context, a store.Appointment, cardText, transcript string) {
-	if w.templates == nil || w.layouter == nil || cardText == "" {
+// layOut prepares the card by the clinic's template and the recommendations by
+// the clinic's recommendations template, the two at once. A failure only costs
+// the head start: the desktop asks again when the doctor opens the appointment.
+func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, transcript string) {
+	if w.templates == nil || w.layouter == nil || c == nil {
 		return
 	}
 	cs, err := w.templates.ClinicSettings(ctx, a.ClinicID)
-	if err != nil || cs.CardTemplate == "" {
-		if err != nil {
-			slog.Warn("read clinic template", "id", a.ID, "error", err)
-		}
+	if err != nil {
+		slog.Warn("read clinic template", "id", a.ID, "error", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, layoutTimeout)
 	defer cancel()
-	started := time.Now()
-	text, err := w.layouter.Layout(ctx, cs.CardTemplate, cardText, transcript)
-	if err != nil {
-		slog.Warn("lay card out by template", "id", a.ID, "error", err)
-		return
+	var wg sync.WaitGroup
+	one := func(kind, template, input string, save func(ctx context.Context, appointmentID, hash, text string) error) {
+		defer wg.Done()
+		if template == "" || input == "" {
+			return
+		}
+		started := time.Now()
+		text, err := w.layouter.Layout(ctx, template, input, transcript)
+		if err != nil {
+			slog.Warn("lay out by template", "kind", kind, "id", a.ID, "error", err)
+			return
+		}
+		if err := save(ctx, a.ID, card.LayoutHash(template, input, transcript), text); err != nil {
+			slog.Warn("keep laid-out text", "kind", kind, "id", a.ID, "error", err)
+			return
+		}
+		slog.Info("template done", "kind", kind, "id", a.ID, "seconds", time.Since(started).Seconds())
 	}
-	if err := w.templates.SaveTemplateText(ctx, a.ID, card.LayoutHash(cs.CardTemplate, cardText, transcript), text); err != nil {
-		slog.Warn("keep template text", "id", a.ID, "error", err)
-		return
-	}
-	slog.Info("template done", "id", a.ID, "seconds", time.Since(started).Seconds())
+	wg.Add(2)
+	go one("template", cs.CardTemplate, c.Text, w.templates.SaveTemplateText)
+	go one("recommendations", cs.RecommendationsTemplate, card.Render(c), w.templates.SaveRecommendationsText)
+	wg.Wait()
 }
 
 // patientSnapshot reads the patient header saved with the appointment, with the

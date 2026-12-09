@@ -12,9 +12,12 @@ const MaxCardTemplate = 20000
 
 // ClinicSettings is what a clinic has set for all its doctors.
 type ClinicSettings struct {
-	CardTemplate  string
-	UpdatedAt     *time.Time
-	UpdatedByName string
+	CardTemplate string
+	// RecommendationsTemplate lays out the recommendations for the owner; empty:
+	// our own card is given instead.
+	RecommendationsTemplate string
+	UpdatedAt               *time.Time
+	UpdatedByName           string
 }
 
 // SplitName splits "Иванова Мария Петровна" into the last name (the first word)
@@ -38,9 +41,9 @@ func (s *DB) ClinicSettings(ctx context.Context, clinicID string) (ClinicSetting
 		return cs, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx,
-		`SELECT cs.card_template, cs.updated_at, COALESCE(u.display_name, '')
+		`SELECT cs.card_template, cs.recommendations_template, cs.updated_at, COALESCE(u.display_name, '')
 		 FROM clinic_settings cs LEFT JOIN users u ON u.id = cs.updated_by
-		 WHERE cs.clinic_id = $1`, clinicID).Scan(&cs.CardTemplate, &cs.UpdatedAt, &cs.UpdatedByName)
+		 WHERE cs.clinic_id = $1`, clinicID).Scan(&cs.CardTemplate, &cs.RecommendationsTemplate, &cs.UpdatedAt, &cs.UpdatedByName)
 	if err = mapErr(err); err == ErrNotFound {
 		return ClinicSettings{}, nil
 	}
@@ -57,6 +60,21 @@ func (s *DB) SetCardTemplate(ctx context.Context, clinicID, userID, template str
 		 VALUES ($1, $2, $3, now())
 		 ON CONFLICT (clinic_id) DO UPDATE
 		 SET card_template = EXCLUDED.card_template, updated_by = EXCLUDED.updated_by, updated_at = now()`,
+		clinicID, template, userID)
+	return mapErr(err)
+}
+
+// SetRecommendationsTemplate stores the clinic's recommendations template; an
+// empty one removes it.
+func (s *DB) SetRecommendationsTemplate(ctx context.Context, clinicID, userID, template string) error {
+	if utf8.RuneCountInString(template) > MaxCardTemplate {
+		return ErrTooLong
+	}
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO clinic_settings (clinic_id, recommendations_template, updated_by, updated_at)
+		 VALUES ($1, $2, $3, now())
+		 ON CONFLICT (clinic_id) DO UPDATE
+		 SET recommendations_template = EXCLUDED.recommendations_template, updated_by = EXCLUDED.updated_by, updated_at = now()`,
 		clinicID, template, userID)
 	return mapErr(err)
 }
@@ -88,6 +106,23 @@ func (s *DB) TemplateText(ctx context.Context, appointmentID string) (hash, text
 func (s *DB) SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error {
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO template_texts (appointment_id, hash, text) VALUES ($1, $2, $3)
+		 ON CONFLICT (appointment_id) DO UPDATE SET hash = EXCLUDED.hash, text = EXCLUDED.text, created_at = now()`,
+		appointmentID, hash, text)
+	return mapErr(err)
+}
+
+// RecommendationsText is the recommendations laid out by the clinic's template,
+// with the hash of what they were made from. ErrNotFound when there are none.
+func (s *DB) RecommendationsText(ctx context.Context, appointmentID string) (hash, text string, err error) {
+	err = s.pool.QueryRow(ctx,
+		`SELECT hash, text FROM recommendation_texts WHERE appointment_id = $1`, appointmentID).Scan(&hash, &text)
+	return hash, text, mapErr(err)
+}
+
+// SaveRecommendationsText keeps the laid-out recommendations of an appointment.
+func (s *DB) SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error {
+	_, err := s.pool.Exec(ctx,
+		`INSERT INTO recommendation_texts (appointment_id, hash, text) VALUES ($1, $2, $3)
 		 ON CONFLICT (appointment_id) DO UPDATE SET hash = EXCLUDED.hash, text = EXCLUDED.text, created_at = now()`,
 		appointmentID, hash, text)
 	return mapErr(err)

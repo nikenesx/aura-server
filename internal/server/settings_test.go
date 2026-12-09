@@ -137,3 +137,73 @@ func TestTemplateText(t *testing.T) {
 		t.Fatalf("someone else's appointment: %d", code)
 	}
 }
+
+func TestRecommendationsText(t *testing.T) {
+	a := newAPI(t, 1<<20)
+	layout := &fakeLayout{}
+	a.handler.Layout = layout
+	token, _ := a.login("admin", testPassword)
+
+	// The template is the clinic's setting, apart from the card template.
+	code, got := a.jsonDo(http.MethodPut, "/v1/settings/recommendations-template", token, map[string]string{"template": "Памятка:\r\nКормить:\n"})
+	if code != http.StatusOK || got["recommendations_template"] != "Памятка:\nКормить:" || got["card_template"] != "" {
+		t.Fatalf("set recommendations template: %d %v", code, got)
+	}
+	if code, _ := a.jsonDo(http.MethodPut, "/v1/settings/recommendations-template", token, map[string]string{"template": strings.Repeat("я", 20001)}); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("long template: %d", code)
+	}
+	a.jsonDo(http.MethodPut, "/v1/settings/card-template", token, map[string]string{"template": "Карта:"})
+	if _, got = a.jsonDo(http.MethodGet, "/v1/settings", token, nil); got["recommendations_template"] != "Памятка:\nКормить:" || got["card_template"] != "Карта:" {
+		t.Fatalf("each template keeps its own: %v", got)
+	}
+	if !strings.Contains(strings.Join(a.auditActions(), ","), "recommendations_template_update") {
+		t.Fatalf("audit: %v", a.auditActions())
+	}
+
+	_, data := a.upload(token, "a.wav", "audio")
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(data, &created)
+	a.waitDone(token, created.ID)
+	base := "/v1/appointments/" + created.ID
+	path := base + "/recommendations-text"
+
+	code, got = a.jsonDo(http.MethodPost, path, token, nil)
+	if code != http.StatusOK || got["status"] != "ready" || !strings.HasPrefix(got["text"].(string), "Памятка:\n") || !strings.Contains(got["text"].(string), "Муся") {
+		t.Fatalf("by template: %d %v", code, got)
+	}
+	calls := layout.calls.Load()
+	a.jsonDo(http.MethodPost, path, token, nil)
+	if layout.calls.Load() != calls {
+		t.Fatalf("not kept: %d -> %d calls", calls, layout.calls.Load())
+	}
+
+	// The recommendations are laid out from the fields, not from a hand-written final card.
+	edit := `{"sections":[],"text":"ВРАЧ ПЕРЕПИСАЛ КАРТУ","text_edited":true,"recommendations_text":"Свои рекомендации\n","recommendations_edited":true}`
+	resp, saved := a.do(http.MethodPut, base+"/card", token, strings.NewReader(edit), nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(saved), `"recommendations_text":"Свои рекомендации"`) || !strings.Contains(string(saved), `"recommendations_edited":true`) {
+		t.Fatalf("save edited recommendations: %d %s", resp.StatusCode, saved)
+	}
+	_, detail := a.do(http.MethodGet, base, token, nil, nil)
+	if !strings.Contains(string(detail), `"recommendations_text":"Свои рекомендации"`) {
+		t.Fatalf("the edit must stick: %s", detail)
+	}
+	_, got = a.jsonDo(http.MethodPost, path, token, nil)
+	if strings.Contains(got["text"].(string), "ВРАЧ ПЕРЕПИСАЛ") || !strings.Contains(got["text"].(string), "Муся") {
+		t.Fatalf("laid out from the fields: %v", got)
+	}
+
+	// Without a template: our own card, and the model is not asked.
+	a.jsonDo(http.MethodPut, "/v1/settings/recommendations-template", token, map[string]string{"template": ""})
+	calls = layout.calls.Load()
+	code, got = a.jsonDo(http.MethodPost, path, token, nil)
+	if code != http.StatusOK || got["status"] != "no_template" || !strings.Contains(got["text"].(string), "Муся") || layout.calls.Load() != calls {
+		t.Fatalf("no template: %d %v", code, got)
+	}
+	// An edit sent without the recommendations drops them back to the fields.
+	resp, saved = a.do(http.MethodPut, base+"/card", token, strings.NewReader(`{"sections":[]}`), nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(saved), "recommendations_text") {
+		t.Fatalf("reset: %d %s", resp.StatusCode, saved)
+	}
+}

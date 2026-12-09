@@ -24,6 +24,7 @@ const maxName = 60
 type Store interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	SetCardTemplate(ctx context.Context, clinicID, userID, template string) error
+	SetRecommendationsTemplate(ctx context.Context, clinicID, userID, template string) error
 	SetUserName(ctx context.Context, userID, last, first string) error
 	Integration(ctx context.Context, clinicID string) (store.Integration, error)
 	UpsertIntegration(ctx context.Context, in store.Integration) error
@@ -42,6 +43,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Get("/v1/settings", h.Get)
 	r.Put("/v1/settings/profile", h.SetProfile)
 	r.Put("/v1/settings/card-template", h.SetCardTemplate)
+	r.Put("/v1/settings/recommendations-template", h.SetRecommendationsTemplate)
 	r.Put("/v1/settings/vetmanager", h.SetVetManager)
 	r.Delete("/v1/settings/vetmanager", h.DeleteVetManager)
 }
@@ -53,6 +55,8 @@ type view struct {
 	CardTemplate          string     `json:"card_template"`
 	CardTemplateUpdatedAt *time.Time `json:"card_template_updated_at"`
 	CardTemplateUpdatedBy string     `json:"card_template_updated_by,omitempty"`
+	// The clinic's template of the recommendations; empty when there is none.
+	RecommendationsTemplate string `json:"recommendations_template"`
 	// The clinic's VetManager connection; the key is never sent back.
 	VetManager *vmView `json:"vetmanager"`
 }
@@ -65,7 +69,8 @@ func (h *Handler) view(ctx context.Context, user store.User) (view, error) {
 	return view{
 		LastName: user.LastName, FirstName: user.FirstName,
 		CardTemplate: cs.CardTemplate, CardTemplateUpdatedAt: cs.UpdatedAt, CardTemplateUpdatedBy: cs.UpdatedByName,
-		VetManager: h.vmView(ctx, user.ClinicID),
+		RecommendationsTemplate: cs.RecommendationsTemplate,
+		VetManager:              h.vmView(ctx, user.ClinicID),
 	}, nil
 }
 
@@ -117,6 +122,16 @@ func (h *Handler) SetProfile(w http.ResponseWriter, r *http.Request) {
 // SetCardTemplate stores the clinic's template; an empty one removes it. Any
 // doctor of the clinic may change it: it is the clinic's, not the doctor's.
 func (h *Handler) SetCardTemplate(w http.ResponseWriter, r *http.Request) {
+	h.setTemplate(w, r, h.db.SetCardTemplate, "card_template_update")
+}
+
+// SetRecommendationsTemplate stores the clinic's template of the
+// recommendations; an empty one removes it.
+func (h *Handler) SetRecommendationsTemplate(w http.ResponseWriter, r *http.Request) {
+	h.setTemplate(w, r, h.db.SetRecommendationsTemplate, "recommendations_template_update")
+}
+
+func (h *Handler) setTemplate(w http.ResponseWriter, r *http.Request, set func(ctx context.Context, clinicID, userID, template string) error, action string) {
 	user, _ := auth.UserFrom(r.Context())
 	var body struct {
 		Template string `json:"template"`
@@ -131,18 +146,18 @@ func (h *Handler) SetCardTemplate(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "the template is too long")
 		return
 	}
-	err := h.db.SetCardTemplate(r.Context(), user.ClinicID, user.ID, tpl)
+	err := set(r.Context(), user.ClinicID, user.ID, tpl)
 	if errors.Is(err, store.ErrTooLong) {
 		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "the template is too long")
 		return
 	}
 	if err != nil {
-		slog.Error("set card template", "error", err)
+		slog.Error("set template", "action", action, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	// The text may hold a clinic's own wording: only its size is logged.
-	h.audit(r, user, "card_template_update", "clinic", user.ClinicID, map[string]any{"chars": utf8.RuneCountInString(tpl)})
+	h.audit(r, user, action, "clinic", user.ClinicID, map[string]any{"chars": utf8.RuneCountInString(tpl)})
 	h.reply(w, r, user)
 }
 

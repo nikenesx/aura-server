@@ -50,6 +50,8 @@ type Store interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
 	TemplateText(ctx context.Context, appointmentID string) (hash, text string, err error)
 	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+	RecommendationsText(ctx context.Context, appointmentID string) (hash, text string, err error)
+	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
 }
 
 // Layouter lays a card's text out by the clinic's template. Nil when the server
@@ -129,6 +131,7 @@ func (h *Handler) Routes(r chi.Router) {
 	r.Put("/v1/appointments/{id}/patient", h.SetPatient)
 	r.Post("/v1/appointments/{id}/card/regenerate", h.Regenerate)
 	r.Post("/v1/appointments/{id}/template-text", h.TemplateText)
+	r.Post("/v1/appointments/{id}/recommendations-text", h.RecommendationsText)
 	r.Post("/v1/appointments/{id}/review", h.RequestReview)
 	r.Get("/v1/appointments/{id}/review", h.GetReview)
 	r.Get("/v1/appointments/{id}/audio", h.Audio)
