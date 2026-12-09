@@ -69,6 +69,18 @@ func RulesWithHistory(c *card.Card, h *card.History, at time.Time) []Item {
 		})
 	}
 
+	// "?" is where the card's check took out a figure nobody said.
+	for _, rec := range listItems(c, "recommendations") {
+		if strings.Contains(rec.Text, "?") {
+			items = append(items, Item{
+				Category: CategoryPrescription, Severity: SeverityWarning, Origin: OriginRule, CardField: "recommendations",
+				Title:   "В назначении пропуск",
+				Detail:  "«" + shorten(rec.Text, 160) + "»: на месте «?» была цифра, которой на приёме не называли. Впишите, что назначили.",
+				Sources: rec.Sources,
+			})
+		}
+	}
+
 	// A prescription with a dose should also say how often and for how long.
 	for _, rec := range listItems(c, "recommendations") {
 		if !hasDose(rec.Text) {

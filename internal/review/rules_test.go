@@ -104,3 +104,16 @@ func TestRulesOnNoCard(t *testing.T) {
 		t.Error("a nil card has findings")
 	}
 }
+
+func TestAGapInAPrescriptionIsAWarning(t *testing.T) {
+	items := Rules(testCard(nil, "диксометазон по ? мг 2 раза в день 3 дня"))
+	var gap *Item
+	for i := range items {
+		if items[i].Title == "В назначении пропуск" {
+			gap = &items[i]
+		}
+	}
+	if gap == nil || gap.Severity != SeverityWarning {
+		t.Fatalf("%+v", items)
+	}
+}

@@ -136,7 +136,10 @@ func NewGenerator(model Model, template Template) *Generator {
 	return &Generator{
 		model:    model,
 		template: template,
-		sampling: llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: cardMaxTokens},
+		// Greedy decoding loops on a long appointment (an hour-long one ran
+		// into max_tokens and took two minutes); a little freedom does not, and
+		// the guards drop what it invents.
+		sampling: llm.Sampling{Temperature: 0.2, TopP: 0.8, TopK: 20, MaxTokens: cardMaxTokens},
 		roles:    llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: 200},
 		// vLLM needs minutes to load the model after a restart; wait for it.
 		retryMinDelay: 2 * time.Second,

@@ -123,6 +123,11 @@ func TestCheckItemCutsUnsaidDetails(t *testing.T) {
 	if got, _ := ev.checkItem("Дексаметазон — 0,005 мл, 3 дня", []int{8}); got != "" {
 		t.Fatalf("an unsaid drug kept: %q", got)
 	}
+	// A said drug with figures from elsewhere keeps the drug and shows the gaps.
+	got, _ = ev.checkItem("энроксил 5% по 0,07 мл выпаивать 1 раз в день 14 дней", []int{9})
+	if got != "энроксил ?% по 0,07 мл выпаивать 1 раз в день ? дней" {
+		t.Fatalf("kept %q", got)
+	}
 }
 
 func TestUnsaid(t *testing.T) {

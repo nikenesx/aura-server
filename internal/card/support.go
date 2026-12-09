@@ -433,6 +433,10 @@ func (e *evidence) checkItem(text string, sources []int) (string, []int) {
 		}
 		return ""
 	})
+	// A figure nobody said becomes "?": the model fills a dose from an earlier
+	// visit or gets it wrong ("0,005" for "0,05"), and the prescription itself
+	// is worth keeping with a gap the doctor sees and fills.
+	text = e.maskUnsaidNumbers(text)
 	locs := itemSep.FindAllStringIndex(text, -1)
 	type part struct{ sep, text string }
 	var parts []part
@@ -509,4 +513,22 @@ func Unsaid(lines []Line, text string) (numbers, names []string) {
 		}
 	}
 	return numbers, names
+}
+
+// doseRe is a figure with its unit, if any: "0,005 мг", "5%", "250".
+var doseRe = regexp.MustCompile(`\d+(?:[.,]\d+)?(?:\s*/\s*\d+)?(?:\s*(?:%|мг/кг|мг|мл|г|кг|ед|ME|МЕ|капл\p{L}*|таб\p{L}*))?`)
+
+// maskUnsaidNumbers puts "?" for each figure in text that was not said, unit
+// and all, keeping the unit: "по 0,005 мг" becomes "по ? мг".
+func (e *evidence) maskUnsaidNumbers(text string) string {
+	return doseRe.ReplaceAllStringFunc(text, func(m string) string {
+		if e.numbersHeard(m) {
+			return m
+		}
+		unit := strings.TrimLeft(digitsRe.ReplaceAllString(fractionRe.ReplaceAllString(m, ""), ""), " ,.")
+		if unit == "" || unit == "%" {
+			return "?" + unit
+		}
+		return "? " + strings.TrimSpace(unit)
+	})
 }
