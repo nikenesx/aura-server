@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -18,9 +19,11 @@ type fakeModel struct {
 	calls    int
 	messages []llm.Message
 	schema   any
+	sampling []llm.Sampling
 }
 
-func (f *fakeModel) JSONStream(_ context.Context, messages []llm.Message, _ string, schema any, _ llm.Sampling, onToken func(int)) (json.RawMessage, error) {
+func (f *fakeModel) JSONStream(_ context.Context, messages []llm.Message, _ string, schema any, s llm.Sampling, onToken func(int)) (json.RawMessage, error) {
+	f.sampling = append(f.sampling, s)
 	for i := 1; onToken != nil && i <= 5000; i += 500 {
 		onToken(i)
 	}
@@ -205,7 +208,7 @@ func TestWordsInSources(t *testing.T) {
 	}
 }
 
-func TestQuotesSource(t *testing.T) {
+func TestCheckItem(t *testing.T) {
 	lines := []Line{
 		{Text: "Преднизолон 5 мг в таблетках, по половине таблетки внутрь через день."},
 		{Text: "Хорошо, давайте посмотрим. Сейчас взвесим."},
@@ -220,8 +223,8 @@ func TestQuotesSource(t *testing.T) {
 		{"Преднизолон 5 мг", []int{1, 0}, true},
 	}
 	for _, tc := range cases {
-		if got := quotesSource(tc.text, tc.sources, lines); got != tc.want {
-			t.Errorf("quotesSource(%q, %v) = %v", tc.text, tc.sources, got)
+		if kept, _ := newEvidence(lines).checkItem(tc.text, tc.sources); (kept != "") != tc.want {
+			t.Errorf("check(%q, %v) kept %q", tc.text, tc.sources, kept)
 		}
 	}
 }
@@ -471,5 +474,44 @@ func TestSchemaCapsSources(t *testing.T) {
 	want := `"sources":{"items":{"type":"integer"},"maxItems":12,"type":"array"}`
 	if n := strings.Count(string(raw), `"sources":`); n == 0 || strings.Count(string(raw), want) != n {
 		t.Fatalf("every sources must carry maxItems %d:\n%s", maxSources, raw)
+	}
+}
+
+func TestSchemaCapsLists(t *testing.T) {
+	schema := responseSchema(VetAppointment, []string{"speaker_0"}, nil)
+	props := schema["properties"].(orderedProps).values
+	lists := 0
+	for _, section := range VetAppointment.Sections {
+		for _, f := range section.Fields {
+			if !f.List {
+				continue
+			}
+			lists++
+			p, _ := props[f.Key].(map[string]any)
+			if p["maxItems"] != maxListItems {
+				t.Fatalf("list %s has no maxItems: %v", f.Key, p)
+			}
+		}
+	}
+	if lists == 0 {
+		t.Fatal("the template has no list fields to check")
+	}
+}
+
+// A reply that loops until max_tokens is tried once more, greedy and with a
+// repetition penalty; a second cut fails the card.
+func TestMakeRetriesOnceWhenCut(t *testing.T) {
+	cut := fmt.Errorf("%w at 8192 tokens", llm.ErrCut)
+	m := &fakeModel{reply: reply, failures: 1, err: cut}
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if m.calls != 2 || m.sampling[1].RepetitionPenalty <= 1 || m.sampling[1].MaxTokens <= cardMaxTokens {
+		t.Fatalf("calls %d, sampling %+v", m.calls, m.sampling)
+	}
+
+	m = &fakeModel{reply: reply, failures: 5, err: cut}
+	if _, err := newTestGenerator(m).Make(context.Background(), lines, nil, nil, nil); !errors.Is(err, llm.ErrCut) || m.calls != 2 {
+		t.Fatalf("err=%v calls=%d", err, m.calls)
 	}
 }

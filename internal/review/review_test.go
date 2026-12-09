@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -85,7 +84,7 @@ func find(items []Item, title string) *Item {
 }
 
 func TestMakeSendsTheCardTheTranscriptAndOnlyTheHeader(t *testing.T) {
-	m := &fakeModel{reply: `{"missed_questions":[],"prescription_issues":[],"differential":[]}`}
+	m := &fakeModel{reply: `{"missed_topics":[],"prescription_issues":[]}`}
 	g := NewGenerator(m, "t-lite", 0)
 	in := Input{
 		Lines: visitLines, Roles: visitRoles,
@@ -121,56 +120,31 @@ func TestMakeSendsTheCardTheTranscriptAndOnlyTheHeader(t *testing.T) {
 	}
 }
 
-func TestSchemaKeepsTheOrderOfTheFindings(t *testing.T) {
-	raw, err := json.Marshal(responseSchema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(raw)
-	a, b, c := strings.Index(s, "missed_questions"), strings.Index(s, "prescription_issues"), strings.Index(s, "differential")
-	if a < 0 || a > b || b > c {
-		t.Errorf("properties are out of order: %d %d %d", a, b, c)
-	}
-	// The model may call a finding a warning, never critical.
-	if strings.Contains(s, `"critical"`) {
-		t.Error("the schema lets the model rate a finding critical")
-	}
-	for _, key := range []string{"title", "detail", "sources"} {
-		if i, j := strings.Index(s, `"`+key+`"`), strings.Index(s, `"sources":{`); key != "sources" && i > j {
-			t.Errorf("%s comes after sources", key)
-		}
-	}
-}
-
-func TestLongTranscriptFallsBackToTheCardAlone(t *testing.T) {
-	m := &fakeModel{reply: `{"missed_questions":[{"title":"Не уточнён рацион","detail":"Чем кормят?","severity":"info","sources":[1]}],
-		"prescription_issues":[],"differential":[]}`}
+func TestLongTranscriptIsReviewedWithoutTheModel(t *testing.T) {
+	m := &fakeModel{}
 	var lines []card.Line
 	for i := 0; i < 400; i++ {
 		lines = append(lines, card.Line{Speaker: "speaker_0", Text: fmt.Sprintf("Фраза номер %d про кошку и её самочувствие, и ещё немного слов.", i)})
 	}
-	g := NewGenerator(m, "t-lite", 2500)
-	out, err := g.Make(context.Background(), Input{Lines: lines, Card: testCard(map[string]string{"complaints": "не ест"})}, nil, nil)
+	c := testCard(map[string]string{"complaints": "не ест"}, "Мелоксикам 0,05 мл")
+	out, err := NewGenerator(m, "t-lite", 2500).Make(context.Background(), Input{Lines: lines, Card: c}, Rules(c), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Mode != ModeCardOnly || out.Note == "" {
-		t.Errorf("mode %q note %q", out.Mode, out.Note)
+	if out.Mode != ModeCardOnly || !strings.Contains(out.Note, "слишком длинная") || m.calls != 0 {
+		t.Errorf("mode %q note %q calls %d", out.Mode, out.Note, m.calls)
 	}
-	if strings.Contains(m.messages[1].Content, "[0]") {
-		t.Error("the transcript was sent anyway")
-	}
-	// Nothing can be cited without the transcript.
-	if len(out.Items) == 0 || len(out.Items[len(out.Items)-1].Sources) != 0 {
-		t.Errorf("items = %+v", out.Items)
+	// The card is still checked against the conversation: 0,05 was never said.
+	if find(out.Items, "В карте то, что на приёме не звучало") == nil || out.Items[0].ID != "r1" {
+		t.Errorf("items = %v", titles(out.Items))
 	}
 }
 
-func TestTooLongEvenForTheCardAlone(t *testing.T) {
+func TestNoTranscriptIsReviewedWithoutTheModel(t *testing.T) {
 	m := &fakeModel{}
-	_, err := NewGenerator(m, "t-lite", 50).Make(context.Background(), Input{Lines: visitLines, Card: testCard(nil)}, nil, nil)
-	if !errors.Is(err, ErrTooLong) || m.calls != 0 {
-		t.Errorf("err = %v, calls = %d", err, m.calls)
+	out, err := NewGenerator(m, "t-lite", 0).Make(context.Background(), Input{Card: testCard(nil)}, nil, nil)
+	if err != nil || out.Mode != ModeCardOnly || m.calls != 0 || !strings.Contains(out.Note, "Расшифровки нет") {
+		t.Errorf("out %+v, err %v, calls %d", out, err, m.calls)
 	}
 }
 
@@ -190,10 +164,8 @@ func TestBadReplyIsAnError(t *testing.T) {
 }
 
 func TestRulesComeFirstAndEverythingIsNumbered(t *testing.T) {
-	m := &fakeModel{reply: `{"missed_questions":[{"title":"Не спросили про вакцинацию","detail":"Когда последний раз прививали?","severity":"info","sources":[]}],
-		"prescription_issues":[],
-		"differential":[{"title":"Панкреатит","detail":"Рвота и отказ от еды.","next_steps":["УЗИ","липаза"],"sources":[1]}]}`}
-	c := testCard(map[string]string{"complaints": "не ест, рвота"}, "Мелоксикам 0,5 мл")
+	m := &fakeModel{reply: `{"missed_topics":[{"topic":"vaccination","why":"инфекция"}],"prescription_issues":[]}`}
+	c := testCard(map[string]string{"complaints": "не ест, рвота"}, "Мелоксикам 0,05 мл")
 	rules := Rules(c)
 	out, err := NewGenerator(m, "t-lite", 0).Make(context.Background(), Input{Lines: visitLines, Roles: visitRoles, Card: c}, rules, nil)
 	if err != nil {
@@ -206,17 +178,22 @@ func TestRulesComeFirstAndEverythingIsNumbered(t *testing.T) {
 		if it.Sources == nil {
 			t.Errorf("item %q has nil sources: it would marshal as null", it.Title)
 		}
+		if it.Category == CategoryDiagnosis {
+			t.Errorf("a diagnosis: %+v", it)
+		}
 	}
-	d := find(out.Items, "Панкреатит")
-	if d == nil || d.Category != CategoryDiagnosis || d.Origin != OriginLLM || !slices.Equal(d.NextSteps, []string{"УЗИ", "липаза"}) {
-		t.Fatalf("diagnosis = %+v", d)
+	if q := find(out.Items, "Не спросили про вакцинацию"); q == nil || q.Origin != OriginLLM {
+		t.Fatalf("items = %v", titles(out.Items))
 	}
-	// The weight rule (a warning: there are prescriptions) outranks the diagnosis hint.
-	if w := find(out.Items, "Не записан вес животного"); w == nil || w.Severity != SeverityWarning || out.Items[0].ID != w.ID && out.Items[0].Severity != SeverityWarning {
-		t.Errorf("items = %v", titles(out.Items))
+	// The card's 0,05 мл was never said: the check of the card against the conversation says so.
+	if d := find(out.Items, "В карте то, что на приёме не звучало"); d == nil || d.Severity != SeverityWarning {
+		t.Fatalf("items = %v", titles(out.Items))
 	}
-	if out.Items[len(out.Items)-1].Category != CategoryDiagnosis {
-		t.Errorf("diagnoses should come last: %v", titles(out.Items))
+	if out.Items[len(out.Items)-1].Category != CategoryMissedQuestion {
+		t.Errorf("questions should come last: %v", titles(out.Items))
+	}
+	if m.sampling.Temperature != 0 {
+		t.Errorf("sampling %+v", m.sampling)
 	}
 }
 

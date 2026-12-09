@@ -144,12 +144,17 @@ cd asr && python bench.py recording.m4a --result result.json && cd ..
 AURA_LLM_URL=http://127.0.0.1:8000 AURA_TRANSCRIPT=asr/result.json go test ./internal/card -run Live -v
 ```
 
-**The card is a draft for the doctor to check, not a record to trust.** On a full synthetic appointment the model filled the diagnosis, prescriptions and doses correctly. Two guards drop what it makes up: a value with no `sources`, and a prescription with no word in common with the phrase it cites. Together they removed an invented owner name, and an entire treatment plan (fipronil, premises treatment, a follow-up date) that the model produced for a clip that ended before any treatment was discussed.
+**The card is a draft for the doctor to check, not a record to trust.** It holds only what was said: no conclusions, no diagnosis, prognosis or differential the doctor did not name. The model writes every value with the phrases it took it from, and `internal/card/support.go` keeps only what those phrases (or, when it cited the wrong ones, another phrase) carry:
 
-What the guards do not catch:
+- A value is checked piece by piece (split at `;`, `,`): at least half of a piece's words must be said near the cited phrases, and no more than half never said at all. "микоплазмоз, пневмоторакс, сердечная недостаточность" keeps only микоплазмоз when nothing else was named.
+- Every number must have been said, in digits or words ("триста восемьдесят" is 380): a dose of 0,005 for a said 0,05 goes.
+- Every name (a capitalised word: a drug, a food) must have been said, allowing one or two letters of speech-recognition slip ("Дексаметазон" for "Диксометазон"); "Тобекс", never said, goes.
+- A prescription keeps its head (what is given) only if it was said, and loses the details that were not ("каждые 12 часов").
+- Sources that count up (58, 59, … 70) are not citations.
 
-- An inference the model can point at a phrase for. It wrote `Порода: б/п` from "подобрали на улице" — what a doctor would write, but never said aloud.
-- Junk that echoes the transcript. On the same truncated clip one recommendation came out as "Сейчас взвесим".
+What the guards do not catch: a said fact put in the wrong field, and a paraphrase that keeps the words but changes the meaning. The doctor checks either way.
+
+To measure a prompt change, run the eval set (`TestEval` in `internal/card/eval_test.go`) on real appointments with checks for what must and must not be in the card and the laid-out template. The set holds client data and lives outside the repository.
 
 So: full recordings give good drafts, partial ones give noise, and the doctor checks either way.
 
@@ -159,7 +164,7 @@ On an RTX 4080 a 60-minute two-speaker recording takes about 45 s (about 25 s wi
 
 ### Card review
 
-A button after the card is done: the model looks over the transcript and the card for what the doctor may have missed (questions not asked, weight or frequency not recorded), prescriptions worth a second look, and diagnoses to rule out. Built-in rules run even with the LLM off; everything the model says goes through guards that drop hints with no source phrase or with a figure nobody said. It needs `LLM_URL`; settings are `REVIEW_*` below. API for the desktop app: [docs/card-review-api.md](docs/card-review-api.md).
+A button after the card is done. Built-in rules (weight or frequency not recorded) run even with the LLM off; the card is checked against the conversation without the model (a dose or a drug in the card nobody said). The model (`review_v4`) only picks which of a fixed list of questions matter for the complaint and were not discussed, and quotes where a prescription in the card differs from what the doctor said; the server checks both against the transcript. It gives no diagnoses and no opinion on the treatment: an 8B model's were more often noise than help. When the transcript does not fit the model, the model is not asked. It needs `LLM_URL`; settings are `REVIEW_*` below. API for the desktop app: [docs/card-review-api.md](docs/card-review-api.md).
 
 ### Benchmark and quality
 
@@ -185,7 +190,7 @@ A repeat visit is short: the doctor and the owner do not say again what they set
 
 At most about 2,500 tokens of it go to the model, the oldest entries dropping first. If VetManager does not answer the history comes back `partial` and the card is made with what there is.
 
-**How the model uses it.** The card prompt gets it as background only: it may explain "the same course as last time", but nothing is copied into the card's fields and nothing cites it as a source. The review prompt (`review_v3`) is told not to ask again for what is already on record (weight within a month, chronic illness, allergies, vaccination, earlier treatment); the "weight not recorded" rule is silent when a weight under 30 days old is in the history. If the prompt is too long for the model, the history is dropped before the transcript. A doctor can switch it off for one appointment (`use_history: false`).
+**How the model uses it.** The card prompt gets it as background only: it may explain "the same course as last time", but nothing is copied into the card's fields and nothing cites it as a source. The review prompt is told not to ask again for what is already on record (weight within a month, chronic illness, allergies, vaccination, earlier treatment); the "weight not recorded" rule is silent when a weight under 30 days old is in the history. If the prompt is too long for the model, the history is dropped before the transcript. A doctor can switch it off for one appointment (`use_history: false`).
 
 **API** (all need a login):
 
@@ -224,7 +229,7 @@ aura-admin vetmanager disconnect --user ivanova
 
 A clinic keeps its own card template (as in VetManager). When it is set, "copy the card" in the desktop app gives the card in the template's structure: the same sections in the same order. The template is one for the whole clinic and lives on the server (`clinic_settings`), so it is there after a new login or on another computer.
 
-**Laying out.** The model only moves what the finished card already says into the template's sections (`template_v1` in `internal/card/layout.go`): it takes facts from the card alone, leaves a section with no data as "—", and puts what has no place in the template under "Прочее". It is asked when the doctor copies, not when the card is made, and the answer is kept per appointment (`template_texts`) until the template or the card changes. A card the doctor wrote by hand is copied as written. If the model does not answer, the card's own text is copied (`status: "failed"`): copying never fails because of a template.
+**Laying out.** The model only moves what the finished card already says (or what the doctor said, from the transcript) into the template's fields (`template_v6` in `internal/card/layout.go`). Each answer cites the card's lines and the transcript's phrases it came from and goes through the same guards as the card; a measured value (ЧСС, ЧДД, temperature) also needs its own word in what it cites, so "84" from "84 дыхательных" never lands in ЧСС. A field with no data is "—". It is asked when the doctor copies, not when the card is made, and the answer is kept per appointment (`template_texts`) until the template or the card changes. A card the doctor wrote by hand is copied as written. If the model does not answer, the card's own text is copied (`status: "failed"`): copying never fails because of a template.
 
 **API** (all need a login):
 

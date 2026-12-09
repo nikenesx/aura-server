@@ -2,12 +2,14 @@
 // doctor may have missed or got wrong: questions that were not asked, doubtful
 // prescriptions, diagnoses worth ruling out.
 //
-// Two things make the findings. Plain rules (rules.go) check what needs no
-// judgement: an empty weight, a prescription without a frequency. The model
-// (review.go) adds what does: what a vet would have asked next, what else the
-// symptoms could be. Whatever the model says goes through guards (guards.go)
-// that drop findings with nothing to stand on, because a small model will
-// happily invent a dose.
+// Three things make the findings. Plain rules (rules.go) check what needs no
+// judgement: an empty weight, a prescription without a frequency. The card is
+// checked against the conversation (Discrepancies): a dose or a drug in the
+// card nobody said. The model (review.go) only picks which of a fixed list of
+// questions matter for the complaint and quotes where a prescription differs
+// from what was said; guards (guards.go) check each against the transcript. It
+// gives no diagnoses and no opinion on the treatment: a small model's were
+// more often noise than help.
 package review
 
 import (
@@ -19,7 +21,7 @@ import (
 
 // PromptVersion names the prompt and guards that make a review. Change it with
 // them, so the doctors' verdicts can be compared across versions.
-const PromptVersion = "review_v3"
+const PromptVersion = "review_v4"
 
 // Disclaimer goes with every review.
 const Disclaimer = "Подсказки сформированы ИИ и не заменяют решение врача."

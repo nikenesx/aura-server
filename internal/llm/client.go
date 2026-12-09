@@ -18,6 +18,10 @@ import (
 // it is down, still loading the model, or overloaded. Worth retrying.
 var ErrUnavailable = errors.New("llm unavailable")
 
+// ErrCut means the reply hit max_tokens before it was finished. Retrying the
+// same request gives the same reply; a different sampling may not.
+var ErrCut = errors.New("llm reply cut")
+
 type Message struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -30,6 +34,9 @@ type Sampling struct {
 	TopP        float64 `json:"top_p"`
 	TopK        int     `json:"top_k"`
 	MaxTokens   int     `json:"max_tokens"`
+	// RepetitionPenalty (vLLM's repetition_penalty) is sent only when set:
+	// it breaks a reply that loops, at some cost to quoting the transcript.
+	RepetitionPenalty float64 `json:"repetition_penalty,omitempty"`
 }
 
 type Client struct {
@@ -85,6 +92,9 @@ func (c *Client) JSONStream(ctx context.Context, messages []Message, name string
 			},
 		},
 	}
+	if s.RepetitionPenalty > 0 {
+		request["repetition_penalty"] = s.RepetitionPenalty
+	}
 	if onToken != nil {
 		request["stream"] = true
 	}
@@ -134,7 +144,7 @@ func (c *Client) JSONStream(ctx context.Context, messages []Message, name string
 		return nil, fmt.Errorf("%w: reply ended early", ErrUnavailable)
 	}
 	if finish == "length" {
-		return nil, fmt.Errorf("llm reply cut at %d tokens", s.MaxTokens)
+		return nil, fmt.Errorf("%w at %d tokens", ErrCut, s.MaxTokens)
 	}
 	return json.RawMessage(content), nil
 }

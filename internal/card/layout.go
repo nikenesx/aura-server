@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -17,7 +19,7 @@ import (
 
 // LayoutPromptVersion is part of the hash of a laid-out card: a new prompt
 // makes the stored ones stale.
-const LayoutPromptVersion = "template_v5"
+const LayoutPromptVersion = "template_v6"
 
 // layoutMaxTokens bounds the laid-out card: it is the card's own text again.
 const layoutMaxTokens = 6144
@@ -167,27 +169,56 @@ func parseSlots(template string) []slot {
 	return out
 }
 
-const slotsPrompt = `Ты заполняешь шаблон карты ветеринарного приёма данными приёма.
-На входе список полей шаблона (номер, тип и вопрос), КАРТА приёма (сжатая сводка) и, если есть, РАСШИФРОВКА приёма. Для каждого поля верни объект {"n": номер поля, "answer": ответ}.
+const slotsPrompt = `Ты переносишь данные приёма в шаблон карты клиники. Карта — это только то, что прозвучало на приёме: без выводов и догадок.
+На входе список полей шаблона (номер, тип и вопрос), КАРТА приёма (строки [К1], [К2], …) и, если есть, РАСШИФРОВКА приёма (фразы [Р1], [Р2], …). Для каждого поля верни объект {"n": номер поля, "answer": ответ, "card": номера строк карты, "phrases": номера фраз расшифровки}.
 
 Правила:
-1. answer — это ТОЛЬКО данные приёма, относящиеся к вопросу. Никогда не повторяй в answer сам вопрос, номер поля или слова «поле», «абзац», «строка».
-2. Сначала ищи в КАРТЕ. Если там для поля ничего нет, поищи в РАСШИФРОВКЕ: если врач прямо сказал (ЧСС, ЧДД, СНК, тургор, слизистые, лимфоузлы, кожа и шерсть, рефлексы, пальпация, аускультация и т. п.), возьми его слова. Слова владельца годятся только для истории и анамнеза.
-3. Ничего не выдумывай и не домысливай: ни дозировок, ни диагнозов, ни цифр, которых нет ни в карте, ни в расшифровке. Нормой («норма», «без патологии») можно ответить, только если врач так сказал.
-4. Если сведений для поля нет, answer равен "—". Поля «да/нет» заполняй, только если это прямо сказано; иначе "—".
-5. Формулировки врача не переписывай: сохраняй его слова, цифры и единицы.
-6. Пометки капсом в вопросе (например "НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ") — указания клиники врачу, а не данные: не пересказывай их.
-7. Тип «строка» — короткий ответ в одну строку. Тип «абзац» — ответ из нескольких предложений.
-8. Если в вопросе поля через «/» или «\» перечислены готовые варианты (например «да/нет», «патология/норма»), answer — один из них, без повтора самих вариантов («да», «норма»); если ничего не сказано — "—". Короткую деталь можно добавить после варианта («да, один раз»).
-9. Один факт может стоять в нескольких полях: шаблон клиники сам повторяет жалобы, историю и осмотр в разных разделах. Если факт относится к вопросу поля, укажи его и там, не пропускай поле только потому, что факт уже назван выше. Простой текст, без разметки.
+1. answer — только сведения, которые прямо отвечают на вопрос поля. Никогда не повторяй в answer сам вопрос, номер поля или слова «поле», «абзац», «строка».
+2. Каждый ответ обязан ссылаться на строки карты (card) и/или фразы расшифровки (phrases), где это сказано. Проверка сверяет слова ответа с ними: ответ без ссылки или со словами, которых там нет, заменяется на "—".
+3. Сначала ищи в КАРТЕ. Если там для поля ничего нет, поищи в РАСШИФРОВКЕ: если врач прямо сказал (ЧСС, ЧДД, СНК, тургор, слизистые, лимфоузлы, кожа и шерсть, рефлексы, пальпация, аускультация и т. п.), возьми его слова. Слова владельца годятся только для жалоб, истории и анамнеза.
+4. Ничего не выдумывай и не домысливай: ни дозировок, ни диагнозов, ни цифр. «Норма», «без патологии», «нет» — только если так сказали. Если сведений нет, answer равен "—".
+5. Показатель — только в своё поле: число дыханий не пиши в ЧСС, пульс не пиши в ЧДД. Если не сказано, к чему относится число, ставь "—".
+6. Не путай время: «Лечение, проведённое ранее» и «препараты на постоянной основе» — то, что было до этого приёма; «Проведённые манипуляции на приёме» — что сделали на самом приёме (уколы, рентген, процедуры); назначения домой туда не пиши. Жалобы не пиши в поля о лечении.
+7. Не переписывай в одно поле всю карту. В поле с вопросом о нескольких вещах (например, «комментарии врача: диф. диагнозы, план диагностики») пиши только то, о чём спрашивают, коротко.
+8. Пометки капсом в вопросе (например "НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ") — указания клиники врачу, а не данные: не пересказывай их.
+9. Тип «строка» — короткий ответ в одну строку. Тип «абзац» — ответ из нескольких предложений, факты через «; ».
+10. Если в вопросе поля через «/» или «\\» перечислены готовые варианты (например «да/нет», «патология/норма»), answer — один из них, без повтора самих вариантов («да», «норма»); если ничего не сказано — "—". Короткую деталь можно добавить после варианта («да, один раз»).
+11. Формулировки врача не переписывай: сохраняй его слова, цифры и единицы. Простой текст, без разметки.
 
-Пример. Поле 1 (абзац): «Жалобы:», поле 2 (строка): «Рвота: да/нет». Карта: «Жалобы: чешется ухо». Расшифровка: «владелец: рвоты нет». Ответ: [{"n":1,"answer":"Чешется ухо"},{"n":2,"answer":"—"}].`
+Пример. Поле 1 (абзац): «Жалобы:», поле 2 (строка): «ЧСС:», поле 3 (строка): «Рвота: да/нет». Карта: «[К1] Жалобы: чешется ухо» и «[К2] Данные осмотра: дыхание 40 в минуту». Расшифровка: «[Р7] владелец: рвоты не было». Ответ: [{"n":1,"answer":"чешется ухо","card":[1],"phrases":[]},{"n":2,"answer":"—","card":[],"phrases":[]},{"n":3,"answer":"нет","card":[],"phrases":[7]}].`
 
 func transcriptBlock(transcript string) string {
 	if transcript == "" {
 		return ""
 	}
 	return "\n\nРАСШИФРОВКА:\n" + transcript
+}
+
+// sourceLines splits text into the non-empty lines a slot answer may cite.
+func sourceLines(text string) []string {
+	var out []string
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// numbered shows lines as "[К1] …" for the model to cite by number.
+func numbered(prefix string, lines []string) string {
+	var b strings.Builder
+	for i, l := range lines {
+		fmt.Fprintf(&b, "[%s%d] %s\n", prefix, i+1, l)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// slotAnswer is one field's answer with what it cites: indexes into the card's
+// lines followed by the transcript's.
+type slotAnswer struct {
+	text    string
+	sources []int
 }
 
 // slotBatch is how many fields go to the model at once: a small model keeps
@@ -202,6 +233,12 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 	for i, sl := range slots {
 		labels[i] = sl.label
 	}
+	cardLines, phraseLines := sourceLines(cardText), sourceLines(transcript)
+	all := make([]Line, 0, len(cardLines)+len(phraseLines))
+	for _, l := range append(slices.Clone(cardLines), phraseLines...) {
+		all = append(all, Line{Text: l})
+	}
+	ev := newEvidence(all)
 	answers := make([]string, len(slots))
 	type batch struct{ from, to int }
 	var batches []batch
@@ -215,14 +252,14 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			got, err := g.fillBatch(ctx, slots, b.from, b.to, cardText, transcript)
+			got, err := g.fillBatch(ctx, slots, b.from, b.to, cardLines, phraseLines)
 			if err != nil {
 				errs[bi] = err
 				return
 			}
 			mu.Lock()
 			for i, a := range got {
-				answers[b.from+i] = cleanAnswer(a, labels)
+				answers[b.from+i] = guardSlot(ev, all, slots[b.from+i], cleanAnswer(a.text, labels), a.sources)
 			}
 			mu.Unlock()
 		}()
@@ -237,7 +274,7 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 }
 
 // fillBatch answers the fields from..to-1; the result is by position.
-func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, cardText, transcript string) ([]string, error) {
+func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, cardLines, phraseLines []string) ([]slotAnswer, error) {
 	var q strings.Builder
 	for i := from; i < to; i++ {
 		kind := "абзац"
@@ -250,10 +287,12 @@ func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, c
 	item := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"n":      map[string]any{"type": "integer"},
-			"answer": map[string]any{"type": "string"},
+			"n":       map[string]any{"type": "integer"},
+			"answer":  map[string]any{"type": "string"},
+			"card":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "maxItems": maxSources},
+			"phrases": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "maxItems": maxSources},
 		},
-		"required":             []string{"n", "answer"},
+		"required":             []string{"n", "answer", "card", "phrases"},
 		"additionalProperties": false,
 	}
 	schema := map[string]any{
@@ -266,7 +305,7 @@ func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, c
 	}
 	messages := []llm.Message{
 		{Role: "system", Content: slotsPrompt},
-		{Role: "user", Content: "ПОЛЯ ШАБЛОНА:\n" + q.String() + "\nКАРТА:\n" + cardText + transcriptBlock(transcript)},
+		{Role: "user", Content: "ПОЛЯ ШАБЛОНА:\n" + q.String() + "\nКАРТА:\n" + numbered("К", cardLines) + transcriptBlock(numbered("Р", phraseLines))},
 	}
 	sampling := llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: slotMaxTokens}
 	raw, err := g.call(ctx, func() (json.RawMessage, error) {
@@ -277,22 +316,36 @@ func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, c
 	}
 	var out struct {
 		Slots []struct {
-			N      int    `json:"n"`
-			Answer string `json:"answer"`
+			N       int    `json:"n"`
+			Answer  string `json:"answer"`
+			Card    []int  `json:"card"`
+			Phrases []int  `json:"phrases"`
 		} `json:"slots"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("decode template slots: %w", err)
 	}
-	answers := make([]string, n)
+	answers := make([]slotAnswer, n)
 	for i, a := range out.Slots {
 		k := a.N - 1 - from
 		if k < 0 || k >= n {
 			k = i // a wrong number: the position is the better guess
 		}
-		if k < n {
-			answers[k] = a.Answer
+		if k >= n {
+			continue
 		}
+		var src []int
+		for _, c := range a.Card {
+			if c >= 1 && c <= len(cardLines) {
+				src = append(src, c-1)
+			}
+		}
+		for _, p := range a.Phrases {
+			if p >= 1 && p <= len(phraseLines) {
+				src = append(src, len(cardLines)+p-1)
+			}
+		}
+		answers[k] = slotAnswer{text: a.Answer, sources: src}
 	}
 	return answers, nil
 }
@@ -368,4 +421,92 @@ func withoutChoices(head string) string {
 		return head
 	}
 	return head[:lineStart+loc[0]]
+}
+
+// vitals are the template's fields for a measured value, with the words that
+// must be in what an answer cites: "84" from "дыхание 84 в минуту" is not ЧСС.
+var vitals = []struct{ label, said []string }{
+	{[]string{"чсс", "пульс"}, []string{"серд", "пульс", "чсс", "удар"}},
+	{[]string{"чдд", "дыхан"}, []string{"дыха", "дыш", "чдд"}},
+	{[]string{"температур"}, []string{"темпер", "°"}},
+}
+
+var digitRe = regexp.MustCompile(`\d`)
+
+// guardSlot keeps what of a slot's answer was said in what it cites, the card
+// or the transcript; "" (a dash in the card) when nothing was. A ready choice
+// ("да", "норма") needs only a citation: its word is the clinic's, not the
+// doctor's.
+func guardSlot(ev *evidence, all []Line, sl slot, answer string, sources []int) string {
+	answer = strings.TrimSpace(answer)
+	if cleanValue(answer) == "" {
+		return ""
+	}
+	if counted(sources) {
+		sources = nil
+	}
+	question := strings.ToLower(lastLine(sl.label))
+	if digitRe.MatchString(answer) {
+		for _, v := range vitals {
+			if !containsAny(question, v.label) {
+				continue
+			}
+			var cited strings.Builder
+			for _, i := range sources {
+				cited.WriteString(strings.ToLower(all[i].Text) + " ")
+			}
+			citedEv := newEvidence([]Line{{Text: cited.String()}})
+			if !containsAny(cited.String(), v.said) || !citedEv.numbersHeard(answer) {
+				slog.Warn("dropped template answer: a value cited from elsewhere", "question", question, "answer", answer)
+				return ""
+			}
+		}
+	}
+	if isChoice(answer, question) {
+		if len(sources) == 0 {
+			slog.Warn("dropped template answer without sources", "question", question, "answer", answer)
+			return ""
+		}
+		return answer
+	}
+	kept, _ := ev.check(answer, sources, true)
+	if kept != answer {
+		slog.Warn("dropped from template answer what was not said", "question", question, "answer", answer, "kept", kept)
+	}
+	return kept
+}
+
+func lastLine(s string) string {
+	lines := sourceLines(s)
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[len(lines)-1]
+}
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// isChoice reports an answer that is one of the question's ready choices, or a
+// plain yes or no, perhaps with a short detail after a comma.
+func isChoice(answer, question string) bool {
+	head := strings.ToLower(strings.TrimSpace(strings.SplitN(answer, ",", 2)[0]))
+	switch head {
+	case "да", "нет", "есть", "норма", "патология", "без патологии":
+		return true
+	}
+	for _, m := range regexp.MustCompile(`[\p{L}-]+(?:\s*[/\\]\s*[\p{L}-]+)+`).FindAllString(question, -1) {
+		for _, c := range regexp.MustCompile(`\s*[/\\]\s*`).Split(m, -1) {
+			if head == strings.ToLower(c) {
+				return true
+			}
+		}
+	}
+	return false
 }

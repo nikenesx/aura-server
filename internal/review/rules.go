@@ -182,3 +182,42 @@ var (
 func hasDose(text string) bool      { return dosePattern.MatchString(text) }
 func hasFrequency(text string) bool { return frequencyPattern.MatchString(text) }
 func hasDuration(text string) bool  { return durationPattern.MatchString(text) }
+
+// Discrepancies are the card's prescriptions and findings with a number or a
+// name that nobody said at the appointment: a dose of 0,005 where the doctor
+// said 0,05, a drug the conversation never mentioned. The card may have been
+// edited by hand since, which is why it is checked again here.
+func Discrepancies(c *card.Card, lines []card.Line) []Item {
+	if c == nil || len(lines) == 0 {
+		return nil
+	}
+	var items []Item
+	check := func(key, text string, sources []int) {
+		nums, names := card.Unsaid(lines, text)
+		if len(nums) == 0 && len(names) == 0 {
+			return
+		}
+		var what []string
+		if len(names) > 0 {
+			what = append(what, strings.Join(names, ", "))
+		}
+		if len(nums) > 0 {
+			what = append(what, strings.Join(nums, ", "))
+		}
+		items = append(items, Item{
+			Category: CategoryInconsistency, Severity: SeverityWarning, Origin: OriginRule, CardField: key,
+			Title:   "В карте то, что на приёме не звучало",
+			Detail:  "«" + shorten(text, 160) + "»: в разговоре не было " + strings.Join(what, "; ") + ". Проверьте.",
+			Sources: sources,
+		})
+	}
+	for _, rec := range listItems(c, "recommendations") {
+		check("recommendations", rec.Text, rec.Sources)
+	}
+	for _, key := range []string{"weight", "temperature", "examination"} {
+		if f := field(c, key); f != nil && f.Value != nil {
+			check(key, *f.Value, f.Sources)
+		}
+	}
+	return items
+}

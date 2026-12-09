@@ -3,17 +3,15 @@ package review
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/llm"
 )
 
-// ErrTooLong means even the card alone does not fit the model's context.
-var ErrTooLong = errors.New("the card is too long to review")
 
 // Model is the part of llm.Client the generator needs.
 type Model = card.Model
@@ -56,8 +54,8 @@ func NewGenerator(model Model, modelName string, maxPromptTokens int) *Generator
 	return &Generator{
 		model:     model,
 		modelName: modelName,
-		// A little freedom for suggesting what else to ask; the guards hold the rest.
-		sampling:        llm.Sampling{Temperature: 0.3, TopP: 0.8, TopK: 20, MaxTokens: reviewMaxTokens},
+		// Picking from a list and quoting: no room for invention.
+		sampling:        llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: reviewMaxTokens},
 		maxPromptTokens: maxPromptTokens,
 	}
 }
@@ -77,14 +75,18 @@ func (g *Generator) Make(ctx context.Context, in Input, rules []Item, onProgress
 		notes = append(notes, "Прошлые приёмы не вошли в запрос к ИИ: он их не учитывал.")
 		msgs = messages(in, true)
 	}
-	if len(in.Lines) == 0 {
-		mode = ModeCardOnly
-	} else if estimateTokens(msgs) > g.maxPromptTokens {
-		mode = ModeCardOnly
-		msgs = messages(in, false)
-	}
-	if estimateTokens(msgs) > g.maxPromptTokens {
-		return Output{}, ErrTooLong
+	// The card against the conversation needs no model and no room in its
+	// context: it runs whenever there is a transcript.
+	rules = append(slices.Clone(rules), Discrepancies(in.Card, in.Lines)...)
+	if len(in.Lines) == 0 || estimateTokens(msgs) > g.maxPromptTokens {
+		// Everything the model says is checked against the transcript; with
+		// the card alone none of it could be, so it is not asked.
+		if len(in.Lines) == 0 {
+			notes = append(notes, "Расшифровки нет: показаны только автоматические проверки.")
+		} else {
+			notes = append(notes, "Расшифровка слишком длинная для ИИ: показаны только автоматические проверки.")
+		}
+		return Output{Items: number(slices.Clone(rules)), Mode: ModeCardOnly, Note: strings.Join(notes, " ")}, nil
 	}
 
 	var onToken func(int)
@@ -100,14 +102,8 @@ func (g *Generator) Make(ctx context.Context, in Input, rules []Item, onProgress
 		return Output{}, fmt.Errorf("decode review: %w", err)
 	}
 
-	lines := in.Lines
-	out := Output{Mode: mode}
-	if mode == ModeCardOnly {
-		lines = nil
-		notes = append(notes, "Расшифровка не вошла в запрос к ИИ: проверена только карта.")
-	}
-	out.Note = strings.Join(notes, " ")
-	items, dropped := newGuard(lines, in.Card, rules).assemble(r)
+	out := Output{Mode: mode, Note: strings.Join(notes, " ")}
+	items, dropped := newGuard(in.Lines, in.Card, rules).assemble(r)
 	out.Items, out.Dropped = items, dropped
 	slog.Info("review made", "mode", mode, "items", len(items), "rules", len(rules), "dropped", dropped)
 	return out, nil

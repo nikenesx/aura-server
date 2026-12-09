@@ -106,6 +106,16 @@ const maxSources = 12
 // --max-model-len together with the transcript.
 const cardMaxTokens = 8192
 
+// maxListItems caps a list field. On a long transcript the model sometimes
+// loops, repeating a list's items until max_tokens runs out; a real card has
+// far fewer.
+const maxListItems = 25
+
+// cutRetry is the one further try after a reply that ran out of tokens: greedy
+// and with a repetition penalty, which breaks a loop, and more room, for a
+// card that is long for real. Transcript and card still fit --max-model-len.
+var cutRetry = llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: 12288, RepetitionPenalty: 1.1}
+
 // rolesExcerpt is how many opening phrases the roles call reads. Who is the
 // doctor is plain from the greeting and the first questions, and a short
 // prompt answers in seconds even for an hour-long recording.
@@ -126,7 +136,7 @@ func NewGenerator(model Model, template Template) *Generator {
 	return &Generator{
 		model:    model,
 		template: template,
-		sampling: llm.Sampling{Temperature: 0.2, TopP: 0.8, TopK: 20, MaxTokens: cardMaxTokens},
+		sampling: llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: cardMaxTokens},
 		roles:    llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: 200},
 		// vLLM needs minutes to load the model after a restart; wait for it.
 		retryMinDelay: 2 * time.Second,
@@ -160,6 +170,12 @@ func (g *Generator) Make(ctx context.Context, lines []Line, roles map[string]str
 	raw, err := g.call(ctx, func() (json.RawMessage, error) {
 		return g.model.JSONStream(ctx, messages, "appointment_card", schema, g.sampling, onToken)
 	})
+	if errors.Is(err, llm.ErrCut) {
+		slog.Warn("card reply cut, trying again with a repetition penalty", "phrases", len(lines), "error", err)
+		raw, err = g.call(ctx, func() (json.RawMessage, error) {
+			return g.model.JSONStream(ctx, messages, "appointment_card", schema, cutRetry, onToken)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -269,16 +285,20 @@ func systemPrompt(t Template) string {
 	var b strings.Builder
 	b.WriteString(`Ты помогаешь ветеринарному врачу оформить карту приёма по автоматической расшифровке разговора врача с владельцем животного.
 
+Карта — это только то, что прозвучало на приёме. Не делай выводов, не обобщай, не додумывай.
+
 Правила:
-1. Используй только то, что сказано в расшифровке. Ничего не добавляй от себя: ни препаратов, ни доз, ни исследований, ни диагнозов, ни предупреждений.
-2. Если сведений для поля нет, ставь value: null, а для списка — пустой список. Особенно это касается Ф.И.О. владельца, породы, возраста, веса и температуры: их часто не произносят вслух, и догадки здесь недопустимы.
-3. Каждое заполненное поле обязано ссылаться хотя бы на одну фразу расшифровки. Значение без ссылки считается выдуманным и отбрасывается.
-4. В рекомендации попадают только назначения и указания врача. Если врач ничего не назначил — например, запись обрывается на осмотре, — список должен быть пустым. Не пересказывай в нём вопросы врача и реплики владельца.
-5. Названия препаратов, дозы, единицы, способ введения, кратность и длительность переноси точно как сказал врач. Не пересчитывай дозы и не исправляй их.
-6. Расшифровка может содержать ошибки распознавания речи. Если название препарата явно искажено, запиши его в правильном написании, но не заменяй одно лекарство другим.
-7. Пиши кратко, в деловом медицинском стиле, без разговорных слов.
-8. В sources укажи номера фраз расшифровки (числа в квадратных скобках), из которых взяты сведения.
-9. В roles укажи роль каждого говорящего: doctor — врач, owner — владелец, other — кто-то ещё.
+1. Используй только то, что сказано в расшифровке. Ничего не добавляй от себя: ни препаратов, ни доз, ни исследований, ни диагнозов, ни заболеваний для исключения, ни прогноза, ни предупреждений. Если врач не произнёс диагноз, прогноз или дифференциальный диагноз — поле пустое.
+2. Отрицательные находки («нет признаков …», «без патологии», «норма») пиши, только если так сказали вслух. Того, о чём не говорили, в карте нет совсем: не пиши, что этого «нет».
+3. Если сведений для поля нет, ставь value: null, а для списка — пустой список. Особенно это касается Ф.И.О. владельца, породы, возраста, веса и температуры: их часто не произносят вслух, и догадки здесь недопустимы.
+4. Каждое заполненное поле обязано ссылаться на фразы расшифровки, где это сказано. Проверка сверяет слова значения со словами этих фраз: что в них не сказано, отбрасывается.
+5. Пиши кратко, короткими фразами, словами врача и владельца: без кавычек и цитат реплик целиком, без вопросов, без разговорных слов («ну», «вот», «э-э», «так»). Не заменяй сказанное медицинскими терминами и названиями, которых не было в разговоре. Числа пиши цифрами.
+6. Отдельные факты внутри поля разделяй «; ».
+7. Каждый факт клади в своё поле: жалобы и история — со слов владельца; данные осмотра — что врач сказал, осматривая животное; лечение, которое было до этого приёма, — в анамнез; рекомендации — только то, что врач назначил сейчас.
+8. В рекомендации попадают только назначения и указания врача. Если врач ничего не назначил — например, запись обрывается на осмотре, — список пустой. Не пересказывай в нём вопросы врача и реплики владельца и не дописывай условия и пояснения, которых врач не говорил.
+9. Названия препаратов, дозы, единицы, способ введения, кратность и длительность переноси точно как сказал врач. Не пересчитывай дозы и не исправляй их. Название, искажённое распознаванием речи, можно записать в правильном написании, но не заменяй одно лекарство другим.
+10. В sources укажи номера фраз расшифровки (числа в квадратных скобках), где это сказано. Не перечисляй номера подряд наугад.
+11. В roles укажи роль каждого говорящего: doctor — врач, owner — владелец, other — кто-то ещё.
 
 Поля карты:
 `)
@@ -404,7 +424,8 @@ func responseSchema(t Template, speakers []string, known map[string]string) map[
 		for _, f := range section.Fields {
 			if f.List {
 				props.set(f.Key, map[string]any{
-					"type": "array",
+					"type":     "array",
+					"maxItems": maxListItems,
 					"items": map[string]any{
 						"type":                 "object",
 						"properties":           item,
@@ -435,6 +456,7 @@ func responseSchema(t Template, speakers []string, known map[string]string) map[
 // sources that point outside the transcript.
 func (g *Generator) fill(reply map[string]json.RawMessage, lines []Line) *Card {
 	c := &Card{Template: g.template.ID, Roles: map[string]string{}}
+	ev := newEvidence(lines)
 	var roles map[string]string
 	_ = json.Unmarshal(reply["roles"], &roles)
 	for _, s := range speakers(lines) {
@@ -453,18 +475,20 @@ func (g *Generator) fill(reply map[string]json.RawMessage, lines []Line) *Card {
 				_ = json.Unmarshal(reply[f.Key], &items)
 				for _, it := range items {
 					text := cleanValue(it.Text)
-					sources := cleanSources(it.Sources, len(lines))
-					// Nothing the model cannot point at in the transcript: a
-					// value with no usable source is treated as made up.
-					switch {
-					case text == "":
-					case len(sources) == 0:
-						slog.Warn("dropped card item without sources", "field", f.Key, "text", text)
-					case !quotesSource(text, sources, lines):
-						slog.Warn("dropped card item unrelated to its sources", "field", f.Key, "text", text)
-					default:
-						fv.Items = append(fv.Items, Item{Text: text, Sources: sources})
+					if text == "" {
+						continue
 					}
+					// Nothing the model cannot point at in the transcript: an
+					// item whose words were not said is treated as made up.
+					kept, sources := ev.checkItem(text, cleanSources(it.Sources, len(lines)))
+					if kept == "" {
+						slog.Warn("dropped card item not said in the transcript", "field", f.Key, "text", text)
+						continue
+					}
+					if kept != text {
+						slog.Warn("dropped from card item what was not said", "field", f.Key, "text", text, "kept", kept)
+					}
+					fv.Items = append(fv.Items, Item{Text: kept, Sources: sources})
 				}
 			} else {
 				var v struct {
@@ -479,11 +503,21 @@ func (g *Generator) fill(reply map[string]json.RawMessage, lines []Line) *Card {
 					case text == "":
 					case len(sources) == 0:
 						slog.Warn("dropped card value without sources", "field", f.Key, "value", text)
-					case f.Verbatim && !wordsInSources(text, sources, lines):
-						slog.Warn("dropped card value not said in its sources", "field", f.Key, "value", text)
+					case f.Verbatim:
+						if wordsInSources(text, sources, lines) {
+							fv.Value, fv.Sources = &text, sources
+						} else {
+							slog.Warn("dropped card value not said in its sources", "field", f.Key, "value", text)
+						}
 					default:
-						fv.Value = &text
-						fv.Sources = sources
+						// Piece by piece: what was not said goes, the rest stays.
+						kept, backed := ev.check(text, sources, true)
+						if kept != text {
+							slog.Warn("dropped from card value what was not said", "field", f.Key, "value", text, "kept", kept)
+						}
+						if kept != "" {
+							fv.Value, fv.Sources = &kept, backed
+						}
 					}
 				}
 			}
@@ -491,8 +525,44 @@ func (g *Generator) fill(reply map[string]json.RawMessage, lines []Line) *Card {
 		}
 		c.Sections = append(c.Sections, sv)
 	}
+	dropOwnerThatIsThePet(c)
 	c.Text = render(c)
 	return c
+}
+
+// dropOwnerThatIsThePet empties an owner's name that is not one: the pet's
+// name ("Арчи Джек Расселтерьер" for the dog Арчи), or a single short word
+// ("Один", from "один раз"). A surname alone, "Иванова", stays.
+func dropOwnerThatIsThePet(c *Card) {
+	var owner, pet *FieldValue
+	for si := range c.Sections {
+		for fi := range c.Sections[si].Fields {
+			switch f := &c.Sections[si].Fields[fi]; f.Key {
+			case "owner_name":
+				owner = f
+			case "pet_name":
+				pet = f
+			}
+		}
+	}
+	if owner == nil || owner.Value == nil {
+		return
+	}
+	ws := words(*owner.Value)
+	drop := len(ws) == 1 && len(ws[0]) < 5
+	if pet != nil && pet.Value != nil {
+		for _, p := range words(*pet.Value) {
+			for _, w := range ws {
+				if string(w) == string(p) {
+					drop = true
+				}
+			}
+		}
+	}
+	if drop {
+		slog.Warn("dropped an owner name that is not one", "value", *owner.Value)
+		owner.Value, owner.Sources = nil, nil
+	}
 }
 
 var notWord = regexp.MustCompile(`[^\p{L}\p{Nd}]+`)
@@ -507,24 +577,6 @@ func stems(text string) map[string]bool {
 		}
 	}
 	return out
-}
-
-// quotesSource reports whether a prescription shares any word with the phrases
-// it cites. A model that invents a prescription tends to cite a phrase at
-// random, and such an item has nothing in common with it.
-func quotesSource(text string, sources []int, lines []Line) bool {
-	cited := map[string]bool{}
-	for _, i := range sources {
-		for stem := range stems(lines[i].Text) {
-			cited[stem] = true
-		}
-	}
-	for stem := range stems(text) {
-		if cited[stem] {
-			return true
-		}
-	}
-	return false
 }
 
 // wordsInSources reports whether every word of a name was said in the cited

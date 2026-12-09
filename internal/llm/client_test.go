@@ -100,8 +100,8 @@ func TestJSONStreamCutOff(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	_, err := NewClient(srv.URL, "m", time.Minute).JSONStream(context.Background(), nil, "card", nil, Sampling{MaxTokens: 1}, func(int) {})
-	if err == nil {
-		t.Fatal("a reply cut at max_tokens must fail")
+	if !errors.Is(err, ErrCut) {
+		t.Fatalf("a reply cut at max_tokens must fail with ErrCut, got %v", err)
 	}
 }
 

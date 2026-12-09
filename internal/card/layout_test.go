@@ -126,7 +126,7 @@ func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 	}
 	// The model sees the fields as a numbered list and the card, and answers by count.
 	user := m.messages[1].Content
-	if !strings.Contains(user, "Поле 1 (абзац): «На что жалуется") || !strings.Contains(user, "Поле 4 (строка): «АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:»") || !strings.Contains(user, "КАРТА:\nЖалобы: зуд 2 недели") {
+	if !strings.Contains(user, "Поле 1 (абзац): «На что жалуется") || !strings.Contains(user, "Поле 4 (строка): «АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:»") || !strings.Contains(user, "КАРТА:\n[К1] Жалобы: зуд 2 недели") {
 		t.Fatalf("prompt:\n%s", user)
 	}
 	props := m.schema.(map[string]any)["properties"].(map[string]any)["slots"].(map[string]any)
@@ -145,7 +145,7 @@ func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 func slotsReply(answers ...string) string {
 	var items []string
 	for i, a := range answers {
-		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a})
+		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a, "card": []int{1}, "phrases": []int{}})
 		items = append(items, string(b))
 	}
 	return `{"slots": [` + strings.Join(items, ",") + `]}`
@@ -161,7 +161,7 @@ func TestLayoutDropsAnEchoedQuestion(t *testing.T) {
 		"[строка]", "", "норма", "Чистые уши",
 	}
 	g := NewGenerator(&fakeModel{reply: slotsReply(echo...)}, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "card", "")
+	got, err := g.Layout(context.Background(), clinicTemplate, "Осмотр: чистые уши", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func (b *batchModel) JSONStream(_ context.Context, messages []llm.Message, _ str
 	// The field numbers asked for: "Поле N (".
 	var items []string
 	for _, m := range regexp.MustCompile(`Поле (\d+) \(`).FindAllStringSubmatch(user, -1) {
-		items = append(items, `{"n":`+m[1]+`,"answer":"ответ `+m[1]+`"}`)
+		items = append(items, `{"n":`+m[1]+`,"answer":"ответ `+m[1]+`","card":[1],"phrases":[]}`)
 	}
 	return json.RawMessage(`{"slots":[` + strings.Join(items, ",") + `]}`), nil
 }
@@ -221,7 +221,7 @@ func TestLayoutSplitsFieldsIntoBatchesAndShowsTheTranscript(t *testing.T) {
 		fmt.Fprintf(&tpl, "Вопрос %d:\n{{{textarea}}}\n", i)
 	}
 	m := &batchModel{}
-	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl.String(), "карта", "врач: ЧСС 120")
+	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl.String(), "ответы: ответ 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30", "врач: ЧСС 120")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestLayoutSplitsFieldsIntoBatchesAndShowsTheTranscript(t *testing.T) {
 		t.Fatalf("batches: %v", m.sizes)
 	}
 	for _, ask := range m.asks {
-		if !strings.Contains(ask, "РАСШИФРОВКА:\nврач: ЧСС 120") {
+		if !strings.Contains(ask, "РАСШИФРОВКА:\n[Р1] врач: ЧСС 120") {
 			t.Fatalf("no transcript:\n%s", ask)
 		}
 	}
@@ -259,6 +259,25 @@ func TestFillTemplateDropsReadyChoices(t *testing.T) {
 	slots := parseSlots(tpl)
 	got := fillTemplate(tpl, slots, []string{"да", "норма", "", "нет", "без патологии"})
 	want := "Рвота: да\nверхний отдел норма\nнижний отдел —\nРинит: нет\nЛимфоузлы: патология/норма, размер\nбез патологии"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLayoutDropsWhatItsSourcesDoNotSay(t *testing.T) {
+	tpl := "ЧСС: {{{textfield}}}\nЧДД: {{{textfield}}}\nЛечение ранее:\n{{{textarea}}}\nКомментарии:\n{{{textarea}}}\nРинит: {{{textfield}}}"
+	reply := `{"slots":[
+		{"n":1,"answer":"84","card":[2],"phrases":[]},
+		{"n":2,"answer":"84","card":[2],"phrases":[]},
+		{"n":3,"answer":"ингаляции Пульмикорт","card":[],"phrases":[1]},
+		{"n":4,"answer":"микоплазмоз; пневмоторакс; сердечная недостаточность","card":[3],"phrases":[]},
+		{"n":5,"answer":"да","card":[],"phrases":[]}]}`
+	card := "Жалобы: кашель\nДанные осмотра: дыхание 84 в минуту\nДифференциальный диагноз: микоплазмоз"
+	got, err := NewGenerator(&fakeModel{reply: reply}, VetAppointment).Layout(context.Background(), tpl, card, "владелец: ингаляции Пульмикорт делали две недели")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ЧСС: —\nЧДД: 84\nЛечение ранее:\nингаляции Пульмикорт\nКомментарии:\nмикоплазмоз\nРинит: —"
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
