@@ -19,7 +19,7 @@ import (
 
 // LayoutPromptVersion is part of the hash of a laid-out card: a new prompt
 // makes the stored ones stale.
-const LayoutPromptVersion = "template_v7"
+const LayoutPromptVersion = "template_v8"
 
 // layoutMaxTokens bounds the laid-out card: it is the card's own text again.
 const layoutMaxTokens = 6144
