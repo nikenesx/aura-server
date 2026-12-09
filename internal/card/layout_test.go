@@ -326,3 +326,19 @@ func TestRuleFor(t *testing.T) {
 		t.Error("an unknown question is left free")
 	}
 }
+
+func TestLayoutKeepsThePiecesAboutTheField(t *testing.T) {
+	tpl := "Положение тела в пространстве (габитус):\n{{{textarea}}}\nКакие препараты принимает на постоянной основе:\n{{{textarea}}}"
+	card := "Анамнез: лечился энроксилом; наполнитель заменён\nДанные осмотра: состояние удовлетворительное; слизистые розовые"
+	reply := `{"slots":[
+		{"n":1,"answer":"состояние удовлетворительное; слизистые розовые","card":[2],"phrases":[]},
+		{"n":2,"answer":"лечился энроксилом; наполнитель заменён","card":[1],"phrases":[]}]}`
+	got, err := NewGenerator(&fakeModel{reply: reply}, VetAppointment).Layout(context.Background(), tpl, card, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Положение тела в пространстве (габитус):\nсостояние удовлетворительное\nКакие препараты принимает на постоянной основе:\nлечился энроксилом"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

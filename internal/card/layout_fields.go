@@ -32,6 +32,8 @@ var slotRules = []slotRule{
 	{asked: []string{"стационар"}, fields: []string{"recommendations"}, transcript: true},
 	{asked: []string{"полост", "пасти", "стоматол"}, fields: []string{"examination"}, transcript: true,
 		said: []string{"зуб", "десн", "паст", "рот", "рта", "язык", "клык", "резц", "моляр", "прикус", "ротов"}},
+	{asked: []string{"постоянной основе"}, fields: []string{"anamnesis"},
+		said: []string{"принима", "получа", "даю", "дают", "давал", "лечил", "лечен", "препарат", "капл", "таблет", "укол", "инъекц", "ингаляц", "витамин", "сироп", "мазь"}},
 	{asked: []string{"лечение", "препарат", "перенес"}, fields: []string{"anamnesis"}},
 	{asked: []string{"диурез"}, fields: []string{"anamnesis", "examination"}, transcript: true,
 		said: []string{"моч", "диурез", "лужи", "писа", "пьёт", "пьет"}},
@@ -51,7 +53,11 @@ var slotRules = []slotRule{
 	{asked: []string{"диурез", "дефекац", "рвот", "понос", "диаре", "стул"}, fields: []string{"anamnesis", "examination"}, transcript: true},
 	{asked: []string{"вес", "масс"}, fields: []string{"weight", "examination"}, transcript: true},
 	{asked: []string{"температур"}, fields: []string{"temperature", "examination"}, transcript: true},
-	{asked: []string{"габитус", "положение тела", "рефлекс", "слизист", "конъюнктив", "ринит", "лимфоуз", "аускульт", "пальпац",
+	{asked: []string{"рефлекс"}, fields: []string{"examination"}, transcript: true,
+		said: []string{"рефлекс", "зрачк", "реагир", "реакц", "трахе", "кашл"}},
+	{asked: []string{"габитус", "положение тела"}, fields: []string{"examination"}, transcript: true,
+		said: []string{"состоян", "положен", "стоит", "лежит", "сидит", "активн", "угнет", "вял", "габитус", "поз"}},
+	{asked: []string{ "рефлекс", "слизист", "конъюнктив", "ринит", "лимфоуз", "аускульт", "пальпац",
 		"кожн", "шерст", "снк", "тургор", "чсс", "чдд", "пульс", "дыхан", "осмотр", "патологи"}, fields: []string{"examination"}, transcript: true},
 }
 
@@ -134,9 +140,25 @@ func (r *slotRule) guard(ev *evidence, all []Line, sl slot, answer string, sourc
 			kept = append(kept, i)
 		}
 	}
-	if len(r.said) > 0 && !containsAny(strings.ToLower(answer), r.said) {
-		slog.Warn("dropped template answer: not about what the field asks", "question", lastLine(sl.label), "answer", answer)
-		return ""
+	if len(r.said) > 0 {
+		// Only the pieces about what the field asks: «Габитус» keeps
+		// «состояние удовлетворительное», not the whole examination.
+		parts, seps := pieces(answer)
+		var b strings.Builder
+		for i, p := range parts {
+			if !containsAny(strings.ToLower(p), r.said) {
+				continue
+			}
+			if b.Len() > 0 {
+				b.WriteString(seps[i])
+			}
+			b.WriteString(p)
+		}
+		if b.Len() == 0 {
+			slog.Warn("dropped template answer: not about what the field asks", "question", lastLine(sl.label), "answer", answer)
+			return ""
+		}
+		answer = strings.TrimSpace(b.String())
 	}
 	if len(kept) < len(sources) && len(kept) == 0 {
 		slog.Warn("dropped template answer from the wrong card field", "question", lastLine(sl.label), "answer", answer)
