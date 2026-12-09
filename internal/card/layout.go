@@ -19,7 +19,7 @@ import (
 
 // LayoutPromptVersion is part of the hash of a laid-out card: a new prompt
 // makes the stored ones stale.
-const LayoutPromptVersion = "template_v6"
+const LayoutPromptVersion = "template_v7"
 
 // layoutMaxTokens bounds the laid-out card: it is the card's own text again.
 const layoutMaxTokens = 6144
@@ -179,7 +179,7 @@ const slotsPrompt = `Ты переносишь данные приёма в ша
 4. Ничего не выдумывай и не домысливай: ни дозировок, ни диагнозов, ни цифр. «Норма», «без патологии», «нет» — только если так сказали. Если сведений нет, answer равен "—".
 5. Показатель — только в своё поле: число дыханий не пиши в ЧСС, пульс не пиши в ЧДД. Если не сказано, к чему относится число, ставь "—".
 6. Не путай время: «Лечение, проведённое ранее» и «препараты на постоянной основе» — то, что было до этого приёма; «Проведённые манипуляции на приёме» — что сделали на самом приёме (уколы, рентген, процедуры); назначения домой туда не пиши. Жалобы не пиши в поля о лечении.
-7. Не переписывай в одно поле всю карту. В поле с вопросом о нескольких вещах (например, «комментарии врача: диф. диагнозы, план диагностики») пиши только то, о чём спрашивают, коротко.
+7. Если у поля написано «бери только из: …», ссылайся только на эти строки карты (и на расшифровку, только если она там названа); других сведений для этого поля нет — тогда "—". Не переписывай в одно поле всю карту. В поле с вопросом о нескольких вещах (например, «комментарии врача: диф. диагнозы, план диагностики») пиши только то, о чём спрашивают, коротко.
 8. Пометки капсом в вопросе (например "НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ") — указания клиники врачу, а не данные: не пересказывай их.
 9. Тип «строка» — короткий ответ в одну строку. Тип «абзац» — ответ из нескольких предложений, факты через «; ».
 10. Если в вопросе поля через «/» или «\\» перечислены готовые варианты (например «да/нет», «патология/норма»), answer — один из них, без повтора самих вариантов («да», «норма»); если ничего не сказано — "—". Короткую деталь можно добавить после варианта («да, один раз»).
@@ -239,6 +239,23 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 		all = append(all, Line{Text: l})
 	}
 	ev := newEvidence(all)
+	lineFields := cardLineFields(cardLines, g.template)
+	// Each rule sees only the lines it may cite; the rest are blanked so the
+	// indexes still match.
+	scoped := map[*slotRule]*evidence{}
+	for _, sl := range slots {
+		r := ruleFor(sl.label)
+		if r == nil || scoped[r] != nil {
+			continue
+		}
+		lines := slices.Clone(all)
+		for i := range lines {
+			if !r.allows(i, len(cardLines), lineFields) {
+				lines[i].Text = ""
+			}
+		}
+		scoped[r] = newEvidence(lines)
+	}
 	answers := make([]string, len(slots))
 	type batch struct{ from, to int }
 	var batches []batch
@@ -252,14 +269,20 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			got, err := g.fillBatch(ctx, slots, b.from, b.to, cardLines, phraseLines)
+			got, err := g.fillBatch(ctx, slots, b.from, b.to, cardLines, phraseLines, g.template)
 			if err != nil {
 				errs[bi] = err
 				return
 			}
 			mu.Lock()
 			for i, a := range got {
-				answers[b.from+i] = guardSlot(ev, all, slots[b.from+i], cleanAnswer(a.text, labels), a.sources)
+				sl := slots[b.from+i]
+				answer, sources := cleanAnswer(a.text, labels), a.sources
+				if r := ruleFor(sl.label); r != nil {
+					answers[b.from+i] = r.guard(scoped[r], all, sl, answer, sources, len(cardLines), lineFields)
+				} else {
+					answers[b.from+i] = guardSlot(ev, all, sl, answer, sources)
+				}
 			}
 			mu.Unlock()
 		}()
@@ -274,14 +297,18 @@ func (g *Generator) fillSlots(ctx context.Context, template string, slots []slot
 }
 
 // fillBatch answers the fields from..to-1; the result is by position.
-func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, cardLines, phraseLines []string) ([]slotAnswer, error) {
+func (g *Generator) fillBatch(ctx context.Context, slots []slot, from, to int, cardLines, phraseLines []string, tpl Template) ([]slotAnswer, error) {
 	var q strings.Builder
 	for i := from; i < to; i++ {
 		kind := "абзац"
 		if slots[i].line {
 			kind = "строка"
 		}
-		fmt.Fprintf(&q, "Поле %d (%s): «%s»\n", i+1, kind, strings.Join(strings.Fields(slots[i].label), " "))
+		fmt.Fprintf(&q, "Поле %d (%s): «%s»", i+1, kind, strings.Join(strings.Fields(slots[i].label), " "))
+		if r := ruleFor(slots[i].label); r != nil {
+			fmt.Fprintf(&q, " — бери только из: %s", fieldTitles(r, tpl))
+		}
+		q.WriteString("\n")
 	}
 	n := to - from
 	item := map[string]any{

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -117,7 +118,7 @@ func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
 func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 	m := &fakeModel{reply: slotsReply("Зуд", "2 недели", "—", "нет", "—", "—", "—", "Чистые уши")}
 	g := NewGenerator(m, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели", "")
+	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели\nДанные осмотра: ринита нет, чистые уши", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +146,7 @@ func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
 func slotsReply(answers ...string) string {
 	var items []string
 	for i, a := range answers {
-		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a, "card": []int{1}, "phrases": []int{}})
+		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a, "card": []int{1, 2}, "phrases": []int{}})
 		items = append(items, string(b))
 	}
 	return `{"slots": [` + strings.Join(items, ",") + `]}`
@@ -269,10 +270,10 @@ func TestLayoutDropsWhatItsSourcesDoNotSay(t *testing.T) {
 	reply := `{"slots":[
 		{"n":1,"answer":"84","card":[2],"phrases":[]},
 		{"n":2,"answer":"84","card":[2],"phrases":[]},
-		{"n":3,"answer":"ингаляции Пульмикорт","card":[],"phrases":[1]},
+		{"n":3,"answer":"ингаляции Пульмикорт","card":[4],"phrases":[]},
 		{"n":4,"answer":"микоплазмоз; пневмоторакс; сердечная недостаточность","card":[3],"phrases":[]},
 		{"n":5,"answer":"да","card":[],"phrases":[]}]}`
-	card := "Жалобы: кашель\nДанные осмотра: дыхание 84 в минуту\nДифференциальный диагноз: микоплазмоз"
+	card := "Жалобы: кашель\nДанные осмотра: дыхание 84 в минуту\nДифференциальный диагноз: микоплазмоз\nАнамнез: ингаляции Пульмикорт делали"
 	got, err := NewGenerator(&fakeModel{reply: reply}, VetAppointment).Layout(context.Background(), tpl, card, "владелец: ингаляции Пульмикорт делали две недели")
 	if err != nil {
 		t.Fatal(err)
@@ -280,5 +281,48 @@ func TestLayoutDropsWhatItsSourcesDoNotSay(t *testing.T) {
 	want := "ЧСС: —\nЧДД: 84\nЛечение ранее:\nингаляции Пульмикорт\nКомментарии:\nмикоплазмоз\nРинит: —"
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestLayoutKeepsEachFieldToItsCardFields(t *testing.T) {
+	tpl := "Лечение, проведенное ранее:\n{{{textarea}}}\nКакие препараты принимает на постоянной основе:\n{{{textarea}}}\n" +
+		"Проведенные манипуляции и лечение на приёме:\n{{{textarea}}}\nОСМОТР ПОЛОСТИ ПАСТИ:\n{{{textarea}}}\nВзяты анализы:\n{{{textarea}}}"
+	card := "Жалобы: возобновился кашель\nАнамнез: получал энроксил\nДанные осмотра: глаз течёт; зубы чистые\nДиагноз: бронхопневмония\n" +
+		"Рекомендованные исследования: рентген — сделано\nРекомендации:\n1) Энроксил 0,07 мл 7 дней"
+	reply := `{"slots":[
+		{"n":1,"answer":"возобновился кашель","card":[1],"phrases":[]},
+		{"n":2,"answer":"Энроксил 0,07 мл 7 дней","card":[7],"phrases":[]},
+		{"n":3,"answer":"рентген — сделано; Энроксил 0,07 мл 7 дней","card":[5,7],"phrases":[]},
+		{"n":4,"answer":"глаз течёт","card":[3],"phrases":[]},
+		{"n":5,"answer":"бронхопневмония","card":[4],"phrases":[]}]}`
+	m := &fakeModel{reply: reply}
+	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl, card, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Лечение, проведенное ранее:\n—\nКакие препараты принимает на постоянной основе:\n—\n" +
+		"Проведенные манипуляции и лечение на приёме:\nрентген — сделано\nОСМОТР ПОЛОСТИ ПАСТИ:\n—\nВзяты анализы:\n—"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if !strings.Contains(m.messages[1].Content, "«Лечение, проведенное ранее:» — бери только из: Анамнез\n") {
+		t.Fatalf("prompt:\n%s", m.messages[1].Content)
+	}
+}
+
+func TestRuleFor(t *testing.T) {
+	for label, want := range map[string][]string{
+		"Проведенные манипуляции и лечение на приёме:":     {"tests", "examination"},
+		"Лечение, проведенное ранее:":                      {"anamnesis"},
+		"АНАМНЕЗ БОЛЕЗНИ\n\nФИЗИКАЛЬНЫЙ ОСМОТР:\n\nРинит:": {"examination"},
+		"ЧДД:": {"examination"},
+	} {
+		r := ruleFor(label)
+		if r == nil || !slices.Equal(r.fields, want) {
+			t.Errorf("%q: %+v", label, r)
+		}
+	}
+	if ruleFor("Что-то своё:") != nil {
+		t.Error("an unknown question is left free")
 	}
 }
