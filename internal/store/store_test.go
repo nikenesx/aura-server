@@ -166,7 +166,7 @@ func TestTouchSessionIsRateLimited(t *testing.T) {
 	}
 
 	before := lastSeen()
-	if err := e.DB.TouchSession(ctx, tok); err != nil {
+	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if !lastSeen().Equal(before) {
@@ -176,11 +176,30 @@ func TestTouchSessionIsRateLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := lastSeen()
-	if err := e.DB.TouchSession(ctx, tok); err != nil {
+	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if !lastSeen().After(stale) {
 		t.Fatal("a stale session must be refreshed")
+	}
+	// In use: it now ends 30 days from now, not an hour after the login.
+	var expires time.Time
+	if err := admin.QueryRow(ctx, `SELECT expires_at FROM aura.sessions`).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Until(expires); d < 29*24*time.Hour || d > 31*24*time.Hour {
+		t.Fatalf("expires in %v", d)
+	}
+	// Never shortened.
+	if _, err := admin.Exec(ctx, `UPDATE aura.sessions SET last_seen_at = now() - interval '10 minutes', expires_at = now() + interval '90 days'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.DB.TouchSession(ctx, tok, time.Hour)
+	if err := admin.QueryRow(ctx, `SELECT expires_at FROM aura.sessions`).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(expires) < 80*24*time.Hour {
+		t.Fatalf("shortened: %v", time.Until(expires))
 	}
 }
 

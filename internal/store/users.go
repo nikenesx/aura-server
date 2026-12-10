@@ -191,12 +191,14 @@ func (s *DB) SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (
 		tokenHash, now))
 }
 
-// TouchSession records activity, but at most once per sessionTouchEvery:
-// otherwise polling would turn into a stream of writes.
-func (s *DB) TouchSession(ctx context.Context, tokenHash []byte) error {
+// TouchSession records activity and moves the session's end to ttl from now
+// (never earlier): a session in use does not run out. At most once per
+// sessionTouchEvery: otherwise polling would turn into a stream of writes.
+func (s *DB) TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE sessions SET last_seen_at = now()
-		 WHERE token_hash = $1 AND last_seen_at < now() - interval '`+sessionTouchEvery+`'`, tokenHash)
+		`UPDATE sessions SET last_seen_at = now(),
+		        expires_at = GREATEST(expires_at, now() + $2 * interval '1 second')
+		 WHERE token_hash = $1 AND last_seen_at < now() - interval '`+sessionTouchEvery+`'`, tokenHash, ttl.Seconds())
 	return err
 }
 

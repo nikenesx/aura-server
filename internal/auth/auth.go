@@ -43,7 +43,7 @@ type Users interface {
 	CreateUser(ctx context.Context, u store.User) (store.User, error)
 	CreateSession(ctx context.Context, s store.Session) error
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (store.User, error)
-	TouchSession(ctx context.Context, tokenHash []byte) error
+	TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration) error
 	DeleteSession(ctx context.Context, tokenHash []byte) error
 	RecordLoginFailure(ctx context.Context, userID string) error
 	RecordLoginSuccess(ctx context.Context, userID string) error
@@ -222,7 +222,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (store.User, e
 	if err != nil {
 		return store.User{}, err
 	}
-	if err := s.users.TouchSession(ctx, hash); err != nil {
+	if err := s.users.TouchSession(ctx, hash, s.ttl); err != nil {
 		slog.Warn("touch session", "error", err)
 	}
 	return user, nil
