@@ -79,6 +79,21 @@ type Config struct {
 	// keys clinics give for outside systems such as VetManager. Empty disables
 	// those integrations.
 	IntegrationsKey []byte
+
+	// AdminToken (ADMIN_TOKEN) opens the operator's dashboard at /admin;
+	// empty: there is no dashboard. AdminInsecureCookie (ADMIN_INSECURE_COOKIE)
+	// lets the cookie go over plain HTTP, for a local run only.
+	AdminToken          string
+	AdminInsecureCookie bool
+	// TelegramBotToken and TelegramChatIDs (TELEGRAM_BOT_TOKEN,
+	// TELEGRAM_CHAT_IDS, comma-separated) receive the alerts. Without both the
+	// alerts only show on the dashboard: half of them is a warning, never a
+	// reason for the API not to start.
+	TelegramBotToken string
+	TelegramChatIDs  []string
+	// TelegramAPIURL (TELEGRAM_API_URL) is where the bot API is reached; a
+	// relay when the hosting blocks api.telegram.org.
+	TelegramAPIURL string
 }
 
 func Load() (Config, error) {
@@ -99,6 +114,24 @@ func Load() (Config, error) {
 		S3PathStyle:    true,
 		UploadPartSize: defaultPartSize,
 		ReviewEnabled:  true,
+	}
+	cfg.AdminToken = strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+	if cfg.AdminToken != "" && len(cfg.AdminToken) < 24 {
+		return Config{}, fmt.Errorf("ADMIN_TOKEN must be at least 24 characters (openssl rand -base64 32)")
+	}
+	if raw := os.Getenv("ADMIN_INSECURE_COOKIE"); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("ADMIN_INSECURE_COOKIE must be true or false")
+		}
+		cfg.AdminInsecureCookie = v
+	}
+	cfg.TelegramBotToken = strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
+	cfg.TelegramAPIURL = strings.TrimRight(envOrDefault("TELEGRAM_API_URL", "https://api.telegram.org"), "/")
+	for _, id := range strings.Split(os.Getenv("TELEGRAM_CHAT_IDS"), ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			cfg.TelegramChatIDs = append(cfg.TelegramChatIDs, id)
+		}
 	}
 	if raw := os.Getenv("REVIEW_ENABLED"); raw != "" {
 		v, err := strconv.ParseBool(raw)

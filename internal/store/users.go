@@ -20,8 +20,10 @@ const (
 	LockDuration    = 15 * time.Minute
 )
 
-// sessionTouchEvery bounds how often last_seen_at is written: the desktop polls once a second.
-const sessionTouchEvery = "5 minutes"
+// sessionTouchEvery bounds how often last_seen_at is written: the desktop polls
+// once a second. A minute is still few writes, and fine enough for the admin
+// dashboard to tell who has the app open (the app pings every 45 seconds).
+const sessionTouchEvery = "1 minute"
 
 type Clinic struct {
 	ID         string
@@ -191,14 +193,25 @@ func (s *DB) SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (
 		tokenHash, now))
 }
 
+// Client is what the desktop app says about itself in its request headers.
+// Empty fields come from older apps and leave what is stored alone.
+type Client struct {
+	Version  string
+	Platform string
+}
+
 // TouchSession records activity and moves the session's end to ttl from now
 // (never earlier): a session in use does not run out. At most once per
-// sessionTouchEvery: otherwise polling would turn into a stream of writes.
-func (s *DB) TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration) error {
+// sessionTouchEvery, unless the app's version changed: otherwise polling would
+// turn into a stream of writes.
+func (s *DB) TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration, client Client) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE sessions SET last_seen_at = now(),
-		        expires_at = GREATEST(expires_at, now() + $2 * interval '1 second')
-		 WHERE token_hash = $1 AND last_seen_at < now() - interval '`+sessionTouchEvery+`'`, tokenHash, ttl.Seconds())
+		        expires_at = GREATEST(expires_at, now() + $2 * interval '1 second'),
+		        app_version = COALESCE($3, app_version), platform = COALESCE($4, platform)
+		 WHERE token_hash = $1 AND (last_seen_at < now() - interval '`+sessionTouchEvery+`'
+		                            OR ($3::text IS NOT NULL AND app_version IS DISTINCT FROM $3))`,
+		tokenHash, ttl.Seconds(), nullStr(truncate(client.Version, 32)), nullStr(truncate(client.Platform, 16)))
 	return err
 }
 

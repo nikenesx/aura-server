@@ -19,7 +19,9 @@ type Handler struct {
 	S3OK func(context.Context) bool
 }
 
-type response struct {
+// Status is the state of the API and what it depends on. Each part is "ok",
+// "unavailable", or for a part that is not set up "unchecked" or "disabled".
+type Status struct {
 	Status string `json:"status"`
 	DB     string `json:"db"`
 	ASR    string `json:"asr"`
@@ -27,17 +29,25 @@ type response struct {
 	S3     string `json:"s3"`
 }
 
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	resp := response{
+// Check probes every part; the admin dashboard and the alerts share it with /health.
+func (h *Handler) Check(ctx context.Context) Status {
+	resp := Status{
 		Status: "ok",
-		DB:     probe(r.Context(), h.DBOK, "unchecked"),
-		ASR:    probe(r.Context(), h.ASROK, "unavailable"),
-		LLM:    probe(r.Context(), h.LLMOK, "disabled"),
-		S3:     probe(r.Context(), h.S3OK, "unavailable"),
+		DB:     probe(ctx, h.DBOK, "unchecked"),
+		ASR:    probe(ctx, h.ASROK, "unavailable"),
+		LLM:    probe(ctx, h.LLMOK, "disabled"),
+		S3:     probe(ctx, h.S3OK, "unavailable"),
 	}
-	code := http.StatusOK
 	if resp.DB == "unavailable" {
 		resp.Status = "unavailable"
+	}
+	return resp
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	resp := h.Check(r.Context())
+	code := http.StatusOK
+	if resp.Status == "unavailable" {
 		code = http.StatusServiceUnavailable
 	}
 	w.Header().Set("Content-Type", "application/json")

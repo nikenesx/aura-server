@@ -9,3 +9,4 @@ deploy.env
 .venv
 __pycache__/
 /data/
+/REVISION

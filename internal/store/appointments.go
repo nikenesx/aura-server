@@ -70,6 +70,9 @@ type Appointment struct {
 	// CardTemplateID is the clinic's card template the final card is laid out
 	// by; nil: the default one.
 	CardTemplateID *string
+	// RecordedAt is when the recording was made, as the app read it from the
+	// files; nil when the app did not say.
+	RecordedAt *time.Time
 	// Patient is the header snapshot of the patient taken when the appointment
 	// was linked, and History what the card and the review were made with
 	// (content table; nil in the history list).
@@ -146,11 +149,11 @@ func (s *DB) CreateAppointment(ctx context.Context, a Appointment) error {
 		_, err := tx.Exec(ctx,
 			`INSERT INTO appointments (id, clinic_id, user_id, created_at, updated_at, filename, audio_key, audio_bytes,
 			                           status, progress, upload_id, content_type, patient_id, history_off, history_keys,
-			                           card_template_id)
+			                           card_template_id, recorded_at)
 			 VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12, $13,
-			         (SELECT id FROM card_templates WHERE clinic_id = $2 AND id = $14))`,
+			         (SELECT id FROM card_templates WHERE clinic_id = $2 AND id = $14), $15)`,
 			a.ID, a.ClinicID, a.UserID, a.CreatedAt, a.Filename, a.AudioKey, a.AudioBytes, string(a.Status), uploadID, a.ContentType,
-			a.PatientID, a.HistoryOff, a.HistoryKeys, a.CardTemplateID)
+			a.PatientID, a.HistoryOff, a.HistoryKeys, a.CardTemplateID, a.RecordedAt)
 		if err != nil {
 			return mapErr(err)
 		}
@@ -261,8 +264,15 @@ func (s *DB) ResetInterrupted(ctx context.Context) (int64, error) {
 	return tag.RowsAffected(), err
 }
 
+// SetStatus moves an appointment along the pipeline. The first step out of
+// the queue marks when processing started; a restart that requeues it keeps
+// that mark, so the time counted includes the wait the restart caused.
 func (s *DB) SetStatus(ctx context.Context, id string, status Status, progress int) error {
-	return s.exec(ctx, `UPDATE appointments SET status = $2, progress = $3, updated_at = now() WHERE id = $1`,
+	return s.exec(ctx,
+		`UPDATE appointments SET status = $2, progress = $3, updated_at = now(),
+		   processing_started_at = CASE WHEN $2 = 'transcribing' THEN COALESCE(processing_started_at, now())
+		                                ELSE processing_started_at END
+		 WHERE id = $1`,
 		id, string(status), progress)
 }
 
@@ -303,7 +313,7 @@ func (s *DB) FinishCard(ctx context.Context, id string, cardJSON json.RawMessage
 		}
 		return execOn(ctx, tx,
 			`UPDATE appointments SET card_edited_at = NULL, card_error = '', status = $2, progress = 100, updated_at = now(),
-			   pet_name = $3, species = $4, owner_name = $5, diagnosis = $6
+			   finished_at = now(), pet_name = $3, species = $4, owner_name = $5, diagnosis = $6
 			 WHERE id = $1`,
 			id, string(StatusDone), nullStr(fields["pet_name"]), nullStr(fields["species"]),
 			nullStr(fields["owner_name"]), nullStr(fields["diagnosis"]))
@@ -313,13 +323,14 @@ func (s *DB) FinishCard(ctx context.Context, id string, cardJSON json.RawMessage
 // FailCard marks the appointment done without a card: the transcript stands.
 func (s *DB) FailCard(ctx context.Context, id, message string) error {
 	return s.exec(ctx,
-		`UPDATE appointments SET card_error = $2, status = $3, progress = 100, updated_at = now() WHERE id = $1`,
+		`UPDATE appointments SET card_error = $2, status = $3, progress = 100, updated_at = now(), finished_at = now()
+		 WHERE id = $1`,
 		id, message, string(StatusDone))
 }
 
 // Fail marks the appointment failed: there is no transcript.
 func (s *DB) Fail(ctx context.Context, id, message string) error {
-	return s.exec(ctx, `UPDATE appointments SET error = $2, status = $3, updated_at = now() WHERE id = $1`,
+	return s.exec(ctx, `UPDATE appointments SET error = $2, status = $3, updated_at = now(), finished_at = now() WHERE id = $1`,
 		id, message, string(StatusFailed))
 }
 

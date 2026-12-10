@@ -24,7 +24,8 @@ func UserFrom(ctx context.Context) (store.User, bool) {
 // Require rejects requests without a live session with 401.
 func (s *Service) Require(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user, err := s.Authenticate(r.Context(), bearer(r))
+		client := store.Client{Version: r.Header.Get("X-Aura-Version"), Platform: r.Header.Get("X-Aura-Platform")}
+		user, err := s.Authenticate(r.Context(), bearer(r), client)
 		if errors.Is(err, ErrInvalidCredentials) {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -97,6 +98,12 @@ func (s *Service) HandleLogout(w http.ResponseWriter, r *http.Request) {
 	if err := s.Logout(r.Context(), bearer(r), user, MetaFrom(r)); err != nil {
 		slog.Error("logout", "error", err)
 	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// HandlePing answers the desktop's heartbeat. Require has already recorded
+// the use; the body is empty.
+func (s *Service) HandlePing(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 

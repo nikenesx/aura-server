@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/nikenesx/aura-server/internal/admin"
 	"github.com/nikenesx/aura-server/internal/appointments"
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/auth"
@@ -121,7 +122,8 @@ func newAPIWith(t *testing.T, maxUpload int64, vm func(db *store.DB) *vetmanager
 	patientsService := patients.NewService(db, registry)
 	worker.EnablePatients(patientsService)
 	h.Patients = patientsService
-	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, patients.NewHandler(patientsService, db), settings.NewHandler(db)))
+	srv := httptest.NewServer(NewRouter(&health.Handler{}, authService, h, patients.NewHandler(patientsService, db), settings.NewHandler(db),
+		admin.NewHandler(testAdminToken, false, db)))
 	t.Cleanup(srv.Close)
 	return &api{t: t, url: srv.URL, db: db, mem: rec, env: env, clinicID: env.Clinic.ID, handler: h, cards: cards}
 }

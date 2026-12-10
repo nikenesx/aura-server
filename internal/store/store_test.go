@@ -166,7 +166,7 @@ func TestTouchSessionIsRateLimited(t *testing.T) {
 	}
 
 	before := lastSeen()
-	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour); err != nil {
+	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour, store.Client{}); err != nil {
 		t.Fatal(err)
 	}
 	if !lastSeen().Equal(before) {
@@ -176,7 +176,7 @@ func TestTouchSessionIsRateLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := lastSeen()
-	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour); err != nil {
+	if err := e.DB.TouchSession(ctx, tok, 30*24*time.Hour, store.Client{}); err != nil {
 		t.Fatal(err)
 	}
 	if !lastSeen().After(stale) {
@@ -194,7 +194,7 @@ func TestTouchSessionIsRateLimited(t *testing.T) {
 	if _, err := admin.Exec(ctx, `UPDATE aura.sessions SET last_seen_at = now() - interval '10 minutes', expires_at = now() + interval '90 days'`); err != nil {
 		t.Fatal(err)
 	}
-	_ = e.DB.TouchSession(ctx, tok, time.Hour)
+	_ = e.DB.TouchSession(ctx, tok, time.Hour, store.Client{})
 	if err := admin.QueryRow(ctx, `SELECT expires_at FROM aura.sessions`).Scan(&expires); err != nil {
 		t.Fatal(err)
 	}

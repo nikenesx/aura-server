@@ -47,6 +47,20 @@ func (c *Client) Healthy(ctx context.Context) bool {
 	return !c.lastOK.IsZero() && time.Since(c.lastOK) < healthyGrace
 }
 
+// Reachable says whether the ASR service answers right now, without the grace
+// Healthy allows: for alerts and the dashboard, which must notice a GPU server
+// that went away. A busy service still answers /progress.
+func (c *Client) Reachable(ctx context.Context) bool {
+	if c.probe(ctx) {
+		c.mu.Lock()
+		c.lastOK = time.Now()
+		c.mu.Unlock()
+		return true
+	}
+	_, _, err := c.Progress(ctx)
+	return err == nil
+}
+
 func (c *Client) probe(ctx context.Context) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
 	if err != nil {

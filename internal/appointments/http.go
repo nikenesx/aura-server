@@ -208,6 +208,9 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 		// CardTemplateID is the clinic's card template for the final card;
 		// omitted: the default one.
 		CardTemplateID *string `json:"card_template_id"`
+		// RecordedAt is when the recording was made, as the app read it from
+		// the files; omitted by older apps.
+		RecordedAt *time.Time `json:"recorded_at"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "body must be {\"filename\", \"size_bytes\"}")
@@ -278,6 +281,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request) {
 	if req.CardTemplateID != nil && validUUID(*req.CardTemplateID) {
 		appt.CardTemplateID = req.CardTemplateID
 	}
+	appt.RecordedAt = plausibleRecordedAt(req.RecordedAt, appt.CreatedAt)
 	if patient != nil {
 		snap, err := json.Marshal(patients.Snapshot(*patient))
 		if err != nil {
@@ -939,4 +943,15 @@ func cleanKeys(in *[]string) []string {
 		}
 	}
 	return out
+}
+
+// plausibleRecordedAt keeps the recording time the app sent unless a wrong
+// clock in the dictaphone or the computer makes it nonsense: it is only used
+// for statistics, so a doubtful value is dropped rather than refused.
+func plausibleRecordedAt(at *time.Time, now time.Time) *time.Time {
+	if at == nil || at.After(now.Add(time.Hour)) || at.Before(now.AddDate(0, 0, -90)) {
+		return nil
+	}
+	t := at.UTC()
+	return &t
 }

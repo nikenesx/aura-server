@@ -43,7 +43,7 @@ type Users interface {
 	CreateUser(ctx context.Context, u store.User) (store.User, error)
 	CreateSession(ctx context.Context, s store.Session) error
 	SessionUser(ctx context.Context, tokenHash []byte, now time.Time) (store.User, error)
-	TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration) error
+	TouchSession(ctx context.Context, tokenHash []byte, ttl time.Duration, client store.Client) error
 	DeleteSession(ctx context.Context, tokenHash []byte) error
 	RecordLoginFailure(ctx context.Context, userID string) error
 	RecordLoginSuccess(ctx context.Context, userID string) error
@@ -209,8 +209,9 @@ func (s *Service) Login(ctx context.Context, username, password string, meta Met
 	return token, user, expires, nil
 }
 
-// Authenticate returns the user a live session token belongs to.
-func (s *Service) Authenticate(ctx context.Context, token string) (store.User, error) {
+// Authenticate returns the user a live session token belongs to and records
+// the use, with what the client says about itself.
+func (s *Service) Authenticate(ctx context.Context, token string, client store.Client) (store.User, error) {
 	if token == "" {
 		return store.User{}, ErrInvalidCredentials
 	}
@@ -222,7 +223,7 @@ func (s *Service) Authenticate(ctx context.Context, token string) (store.User, e
 	if err != nil {
 		return store.User{}, err
 	}
-	if err := s.users.TouchSession(ctx, hash, s.ttl); err != nil {
+	if err := s.users.TouchSession(ctx, hash, s.ttl, client); err != nil {
 		slog.Warn("touch session", "error", err)
 	}
 	return user, nil

@@ -366,6 +366,27 @@ pgBackRest, stanza `aura`, with continuous WAL archiving (loss of at most about 
 
 Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest backup from repo2 into a throwaway cluster on port 5499 under `/tmp`, counts the rows of every table, compares the goose version with the live database and deletes the cluster. Run it by hand once a month and before every release that changes the schema.
 
+## Admin dashboard and alerts
+
+`https://api.auravets.ru/admin` shows, across all clinics:
+
+- the servers: API (build and uptime), database, S3, ASR and LLM on the GPU server, and whether ASR is transcribing now;
+- appointments: today, in the pipeline now, the last 7 days, a 30-day chart, average processing time, recording length and how long after the visit the recording was uploaded;
+- the latest 50 appointments with their errors (metadata only, never a transcript or a card);
+- clinics, and doctors: online now (the app pings every 45 s), the app's version and platform;
+- the alerts below.
+
+Access is one token, `ADMIN_TOKEN` in `.env` (`openssl rand -base64 32`), entered on the page; it gives a 7-day cookie. Changing the token signs everyone out. Without it there is no `/admin` at all.
+
+The alerts run once a minute and go to Telegram when `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_IDS` are set (otherwise they only show on the dashboard):
+
+- a server (database, S3, ASR, LLM) has not answered for 5 minutes, repeated every 30 minutes, and when it is back;
+- an appointment failed or got no card;
+- an appointment in the pipeline has not moved for 30 minutes;
+- a summary of the day at 20:00 Moscow time.
+
+Processing time, the recording time and the app's version are recorded from migration 00010 on: older appointments and older apps show a dash.
+
 ## Configuration
 
 | Variable        | Default                         | Description                          |
@@ -377,6 +398,10 @@ Practise this: `sudo bash deploy/postgres/restore-drill.sh` restores the latest 
 | `SESSION_TTL`   | `720h`                          | Lifetime of a login session          |
 | `INTEGRATIONS_KEY` | empty                        | base64 of 32 bytes (`openssl rand -base64 32`); encrypts clinics' VetManager API keys. Empty disables the integration |
 | `LOG_LEVEL`     | `info`                          | Log level                            |
+| `ADMIN_TOKEN`   | empty (no dashboard)            | Token for `/admin`, at least 24 characters |
+| `ADMIN_INSECURE_COOKIE` | `false`                 | Let the admin cookie go over plain HTTP; only for a local run |
+| `TELEGRAM_API_URL` | `https://api.telegram.org` | Where the bot API is reached: a relay when the hosting blocks Telegram |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_IDS` | empty | Bot and comma-separated chats or channels (`-100…`) for alerts; with one of them missing the alerts only show on the dashboard |
 | `ASR_URL`       | `http://127.0.0.1:8090`         | Python ASR worker                    |
 | `MAX_UPLOAD_BYTES` | `536870912`                  | Upload size limit                    |
 | `ASR_TIMEOUT`   | `30m`                           | Worker timeout                       |

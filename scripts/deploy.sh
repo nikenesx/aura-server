@@ -36,6 +36,13 @@ for cmd in ssh rsync; do
 	fi
 done
 
+# The server builds without .git: tell it which commit this is, for /admin.
+revision="$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -n "$(git -C "${ROOT}" status --porcelain 2>/dev/null)" ]]; then
+	revision="${revision}+dirty"
+fi
+echo "${revision} $(date -u +%Y-%m-%dT%H:%MZ)" >"${ROOT}/REVISION"
+
 echo "==> Syncing sources to ${REMOTE}:${DEPLOY_DIR}"
 ssh "${REMOTE}" "mkdir -p '${DEPLOY_DIR}'"
 rsync -az --delete \

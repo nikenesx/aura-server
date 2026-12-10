@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Aura · Мониторинг</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<main class="viz-root">
+  <section id="login" class="login" hidden>
+    <form id="login-form" class="card login-card">
+      <h1>Aura · Мониторинг</h1>
+      <label for="token">Токен администратора</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Войти</button>
+      <p id="login-error" class="error" role="alert"></p>
+    </form>
+  </section>
+
+  <section id="dash" hidden>
+    <header class="top">
+      <div>
+        <h1>Aura · Мониторинг</h1>
+        <p class="muted" id="updated">Загрузка…</p>
+      </div>
+      <div class="top-actions">
+        <span id="now-badge" class="badge"></span>
+        <button id="refresh" type="button" class="ghost">Обновить</button>
+        <button id="logout" type="button" class="ghost">Выйти</button>
+      </div>
+    </header>
+    <p id="load-error" class="error banner" role="alert" hidden></p>
+
+    <h2>Серверы</h2>
+    <div id="servers" class="grid servers"></div>
+
+    <h2>Приёмы</h2>
+    <div id="kpis" class="grid kpis"></div>
+
+    <div class="card">
+      <div class="card-head">
+        <h3>Приёмы по дням, 30 дней</h3>
+        <div class="legend">
+          <span><i class="sw sw-done"></i>Готово</span>
+          <span><i class="sw sw-failed"></i>С ошибкой</span>
+        </div>
+      </div>
+      <div id="chart" class="chart"></div>
+    </div>
+
+    <div class="card">
+      <h3>Последние приёмы</h3>
+      <div class="table-wrap"><table id="feed"></table></div>
+    </div>
+
+    <div class="two">
+      <div class="card">
+        <h3>Клиники</h3>
+        <div class="table-wrap"><table id="clinics"></table></div>
+      </div>
+      <div class="card">
+        <h3>Уведомления</h3>
+        <ul id="alerts" class="alerts"></ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Врачи и приложение</h3>
+      <div class="table-wrap"><table id="users"></table></div>
+    </div>
+  </section>
+  <div id="tip" class="tip" hidden></div>
+</main>
+</body>
+</html>

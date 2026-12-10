@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nikenesx/aura-server/internal/admin"
+	"github.com/nikenesx/aura-server/internal/alerts"
 	"github.com/nikenesx/aura-server/internal/appointments"
 	"github.com/nikenesx/aura-server/internal/audio"
 	"github.com/nikenesx/aura-server/internal/auth"
@@ -138,9 +140,44 @@ func Run() error {
 		}
 	}
 
+	// The dashboard and the alerts want to know at once when the GPU server
+	// is gone, without the grace /health gives a busy ASR.
+	watchHealth := func(ctx context.Context) health.Status {
+		st := healthHandler.Check(ctx)
+		if asr.Reachable(ctx) {
+			st.ASR = "ok"
+		} else {
+			st.ASR = "unavailable"
+		}
+		return st
+	}
+	var notify alerts.Notifier
+	switch {
+	case cfg.TelegramBotToken != "" && len(cfg.TelegramChatIDs) > 0:
+		tg := alerts.NewTelegram(cfg.TelegramBotToken, cfg.TelegramChatIDs)
+		tg.BaseURL = cfg.TelegramAPIURL
+		notify = tg
+	case cfg.TelegramBotToken != "" || len(cfg.TelegramChatIDs) > 0:
+		slog.Warn("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_IDS go together; with one missing, alerts only show on the admin dashboard")
+	default:
+		slog.Warn("TELEGRAM_BOT_TOKEN is empty, alerts only show on the admin dashboard")
+	}
+	monitor := alerts.NewMonitor(db, watchHealth, notify)
+	background.Add(1)
+	go func() { defer background.Done(); monitor.Run(ctx) }()
+
+	adminHandler := admin.NewHandler(cfg.AdminToken, !cfg.AdminInsecureCookie, db)
+	if adminHandler != nil {
+		adminHandler.Health = watchHealth
+		adminHandler.GPUProgress = asr.Progress
+		adminHandler.Alerts = monitor.Events
+	} else {
+		slog.Warn("ADMIN_TOKEN is empty, the admin dashboard is off")
+	}
+
 	router := server.NewRouter(healthHandler, authService, appointmentsHandler, patientsHandler, settings.NewHandler(db).WithVetManager(settings.VetManager{
 		Box: box, Resolver: vmRegistry.Resolver(), AllowedSuffixes: vetmanager.NewResolver().AllowedSuffixes, Forget: vmRegistry.Forget,
-	}))
+	}), adminHandler)
 	srv := server.New(cfg, router)
 
 	// Order matters: stop taking requests, then stop the worker and the

@@ -25,7 +25,10 @@ cd "${APP_DIR}"
 mkdir -p bin
 
 echo "==> go build"
-CGO_ENABLED=0 go build -trimpath -o bin/api ./cmd/api
+# REVISION is written by scripts/deploy.sh: "<commit> <time>", shown on /admin.
+revision="$(tr ' ' '_' <REVISION 2>/dev/null || echo unknown)"
+CGO_ENABLED=0 go build -trimpath \
+	-ldflags "-X github.com/nikenesx/aura-server/internal/version.Revision=${revision}" -o bin/api ./cmd/api
 CGO_ENABLED=0 go build -trimpath -o bin/migrate ./cmd/migrate
 CGO_ENABLED=0 go build -trimpath -o bin/aura-admin ./cmd/aura-admin
 if id -u "${APP_USER}" >/dev/null 2>&1; then
