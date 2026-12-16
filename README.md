@@ -229,7 +229,14 @@ aura-admin vetmanager disconnect --user ivanova
 
 A clinic keeps its own card template (as in VetManager). When it is set, "copy the card" in the desktop app gives the card in the template's structure: the same sections in the same order. The template is one for the whole clinic and lives on the server (`clinic_settings`), so it is there after a new login or on another computer.
 
-**Laying out.** The model only moves what the finished card already says (or what the doctor said, from the transcript) into the template's fields (`template_v8` in `internal/card/layout.go`). A field's question picks, in code, which card fields it may take from and whether the transcript too (`internal/card/layout_fields.go`): «Лечение, проведенное ранее» only from the anamnesis, «Проведенные манипуляции на приёме» only from the tests and the examination, «Осмотр полости пасти» only an answer about the mouth; the model is told so, and citations of other fields are dropped. Each answer cites the card's lines and the transcript's phrases it came from and goes through the same guards as the card; a measured value (ЧСС, ЧДД, temperature) also needs its own word in what it cites, so "84" from "84 дыхательных" never lands in ЧСС. A field with no data is "—". It is asked when the doctor copies, not when the card is made, and the answer is kept per appointment (`template_texts`) until the template or the card changes. A card the doctor wrote by hand is copied as written. If the model does not answer, the card's own text is copied (`status: "failed"`): copying never fails because of a template.
+**Laying out.** A template is split into fields, by its `{{{textarea}}}`/`{{{textfield}}}` placeholders or, in a plain-text one, by its questions (`internal/card/parse.go`); the clinic's own words are never rewritten. The result is a document of blocks (`card.Doc`): the template's text before each answer, the answer, and the numbers of the transcript phrases it came from (`template_v9` in `internal/card/layout.go`).
+
+- A field's question picks, in code, which card fields may answer it and what the answer must be about (`internal/card/layout_fields.go`). What the card already says goes into its field word for word, without the model.
+- The model is asked only about the fields the card has nothing for, a dozen at a time, and its answers go through the same guards as the card. A ready choice («да/нет», «патология/норма») needs somebody to have spoken of the question; a measured value (ЧСС, ЧДД, temperature) needs its own word in what it cites.
+- What no field took gets one more small call, in which the model only picks a field number. The rest is listed apart (`rest`), so the doctor sees what the template has no place for.
+- Recommendations are only sorted into fields, never rewritten; those with no field go under «Другие рекомендации:».
+
+The worker lays a card out as soon as it is made, and the result is kept per appointment (`template_texts`, `recommendation_texts`) until the template or the card's fields change. If the model does not answer, our own form comes back (`status: "failed"`): copying never fails because of a template. The doctor's edits of the blocks are saved with the card (`text_doc`, `recommendations_doc`); `Card.Effective` puts them back into the card's fields for the history, the review and the list of appointments.
 
 **API** (all need a login):
 
@@ -238,7 +245,8 @@ A clinic keeps its own card template (as in VetManager). When it is set, "copy t
 | `GET /v1/settings` | `last_name`, `first_name`, `card_template`, `card_template_updated_at`, `card_template_updated_by` |
 | `PUT /v1/settings/profile` `{last_name, first_name}` | the doctor's own name (both required, up to 60 characters each); `display_name` becomes "last first" |
 | `PUT /v1/settings/card-template` `{template}` | stores the clinic's template, up to 20,000 characters; an empty one removes it. Any doctor of the clinic may change it. Audited with its length, never its words |
-| `POST /v1/appointments/{id}/template-text` | `{status, text}`: `ready` (by the template), `no_template` or `failed` (the card's own text) |
+| `POST /v1/appointments/{id}/template-text` | `{status, text, doc}`: `ready` (by the template), `no_template` or `failed` (our own form). `doc` is the text by blocks; `text` is for older apps |
+| `POST /v1/appointments/{id}/recommendations-text` | the same for the recommendations template |
 
 ## Recordings in S3
 

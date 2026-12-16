@@ -25,5 +25,19 @@ func SummaryFields(raw json.RawMessage) map[string]string {
 			}
 		}
 	}
+	// What the doctor wrote in the laid-out texts wins over the draft's fields.
+	if full, err := Decode(raw); err == nil {
+		for _, s := range full.Effective().Sections {
+			for _, f := range s.Fields {
+				if f.List {
+					continue
+				}
+				delete(out, f.Key)
+				if f.Value != nil {
+					out[f.Key] = *f.Value
+				}
+			}
+		}
+	}
 	return out
 }

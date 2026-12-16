@@ -28,8 +28,12 @@ const (
 
 type templateTextView struct {
 	Status string `json:"status"`
-	// Text is the card by the template; the card's own text when it could not be laid out.
+	// Text is the card by the template; the card's own text when it could not be
+	// laid out. Apps from before the blocks show it.
 	Text string `json:"text"`
+	// Doc is the same block by block, each with the phrases it came from. Without
+	// a template, and when the model failed, it is our own form.
+	Doc *card.Doc `json:"doc"`
 	// TemplateID is the card template the text was laid out by (empty for the
 	// recommendations, and when there is no template).
 	TemplateID string `json:"template_id,omitempty"`
@@ -77,7 +81,7 @@ func (h *Handler) SetCardTemplate(w http.ResponseWriter, r *http.Request) {
 // card's own text comes back with status "failed".
 func (h *Handler) TemplateText(w http.ResponseWriter, r *http.Request) {
 	h.layOut(w, r, layoutKind{
-		name: "template",
+		kind: card.KindCard,
 		template: func(ctx context.Context, a store.Appointment, _ store.ClinicSettings) (string, string, error) {
 			t, err := h.db.CardTemplateFor(ctx, a.ClinicID, a.CardTemplateID)
 			if errors.Is(err, store.ErrNotFound) {
@@ -85,7 +89,7 @@ func (h *Handler) TemplateText(w http.ResponseWriter, r *http.Request) {
 			}
 			return t.ID, t.Body, err
 		},
-		input: func(c *card.Card) string { return c.Text },
+		plain: func(c *card.Card) string { return c.Text },
 		get:   h.db.TemplateText,
 		save:  h.db.SaveTemplateText,
 	})
@@ -96,11 +100,11 @@ func (h *Handler) TemplateText(w http.ResponseWriter, r *http.Request) {
 // it is our own card, from the fields. Kept and reused like TemplateText.
 func (h *Handler) RecommendationsText(w http.ResponseWriter, r *http.Request) {
 	h.layOut(w, r, layoutKind{
-		name: "recommendations",
+		kind: card.KindRecommendations,
 		template: func(_ context.Context, _ store.Appointment, cs store.ClinicSettings) (string, string, error) {
 			return "", cs.RecommendationsTemplate, nil
 		},
-		input: card.Render,
+		plain: card.Render,
 		get:   h.db.RecommendationsText,
 		save:  h.db.SaveRecommendationsText,
 	})
@@ -108,14 +112,13 @@ func (h *Handler) RecommendationsText(w http.ResponseWriter, r *http.Request) {
 
 // layoutKind is one text laid out by one of the clinic's templates.
 type layoutKind struct {
-	name string
+	kind string
 	// template is the id (when it has one) and the text of the template.
 	template func(context.Context, store.Appointment, store.ClinicSettings) (id, body string, err error)
-	// input is the card's text the template is filled from; it is also the
-	// answer when there is no template or the model fails.
-	input func(*card.Card) string
-	get   func(ctx context.Context, appointmentID string) (hash, text string, err error)
-	save  func(ctx context.Context, appointmentID, hash, text string) error
+	// plain is the text for older apps when there is no template or the model fails.
+	plain func(*card.Card) string
+	get   func(ctx context.Context, appointmentID string) (store.LaidOut, error)
+	save  func(ctx context.Context, appointmentID string, l store.LaidOut) error
 }
 
 func (h *Handler) layOut(w http.ResponseWriter, r *http.Request, k layoutKind) {
@@ -140,41 +143,58 @@ func (h *Handler) layOut(w http.ResponseWriter, r *http.Request, k layoutKind) {
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	input := k.input(c)
 	templateID, template, err := k.template(r.Context(), a, cs)
 	if err != nil {
 		slog.Error("read card template", "id", a.ID, "error", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
+	answer := func(status, text string, d *card.Doc) {
+		v := templateTextView{Status: status, Text: text, Doc: d}
+		if status != layoutNone {
+			v.TemplateID = templateID
+		}
+		httpx.WriteJSON(w, http.StatusOK, v)
+	}
 	if template == "" {
-		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutNone, Text: input})
+		answer(layoutNone, k.plain(c), card.OwnDoc(c, k.kind))
 		return
 	}
 
-	transcript := card.TranscriptText(a.Transcript, a.Roles)
-	hash := card.LayoutHash(template, input, transcript)
-	if got, text, err := k.get(r.Context(), a.ID); err == nil && got == hash {
-		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutReady, Text: text, TemplateID: templateID})
-		return
-	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
-		slog.Warn("read stored laid-out text", "kind", k.name, "id", a.ID, "error", err)
+	lines, roles := card.TranscriptPhrases(a.Transcript, a.Roles)
+	req := card.LayoutRequest{Kind: k.kind, Template: template, Card: c, Lines: lines, Roles: roles}
+	hash := req.Hash()
+	switch got, err := k.get(r.Context(), a.ID); {
+	case err == nil && got.Hash == hash:
+		var d card.Doc
+		if err := json.Unmarshal(got.Doc, &d); err == nil {
+			answer(layoutReady, got.Text, &d)
+			return
+		}
+		slog.Warn("stored laid-out text is unreadable; making it again", "kind", k.kind, "id", a.ID)
+	case err != nil && !errors.Is(err, store.ErrNotFound):
+		slog.Warn("read stored laid-out text", "kind", k.kind, "id", a.ID, "error", err)
 	}
 
 	if h.Layout == nil {
-		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutFailed, Text: input, TemplateID: templateID})
+		answer(layoutFailed, k.plain(c), card.OwnDoc(c, k.kind))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), layoutTimeout)
 	defer cancel()
-	text, err := h.Layout.Layout(ctx, template, input, transcript)
+	d, err := h.Layout.Layout(ctx, req)
 	if err != nil {
-		slog.Warn("lay out by template", "kind", k.name, "id", a.ID, "error", err)
-		httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutFailed, Text: input, TemplateID: templateID})
+		slog.Warn("lay out by template", "kind", k.kind, "id", a.ID, "error", err)
+		answer(layoutFailed, k.plain(c), card.OwnDoc(c, k.kind))
 		return
 	}
-	if err := k.save(context.WithoutCancel(r.Context()), a.ID, hash, text); err != nil {
-		slog.Warn("keep laid-out text", "kind", k.name, "id", a.ID, "error", err)
+	text := d.Text()
+	raw, err := json.Marshal(d)
+	if err == nil {
+		err = k.save(context.WithoutCancel(r.Context()), a.ID, store.LaidOut{Hash: hash, Text: text, Doc: raw})
 	}
-	httpx.WriteJSON(w, http.StatusOK, templateTextView{Status: layoutReady, Text: text, TemplateID: templateID})
+	if err != nil {
+		slog.Warn("keep laid-out text", "kind", k.kind, "id", a.ID, "error", err)
+	}
+	answer(layoutReady, text, d)
 }

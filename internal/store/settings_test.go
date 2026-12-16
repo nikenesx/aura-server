@@ -61,13 +61,18 @@ func TestTemplateTextKeptPerAppointment(t *testing.T) {
 	e := storetest.New(t)
 	u := e.AddUser(t, "anna")
 	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
-	if _, _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("none yet: %v", err)
 	}
-	_ = e.DB.SaveTemplateText(ctx, id, "h1", "one")
-	_ = e.DB.SaveTemplateText(ctx, id, "h2", "two")
-	if h, text, err := e.DB.TemplateText(ctx, id); err != nil || h != "h2" || text != "two" {
-		t.Fatalf("kept: %q %q %v", h, text, err)
+	// One kept before the blocks were is made again.
+	_ = e.DB.SaveTemplateText(ctx, id, store.LaidOut{Hash: "h0", Text: "old"})
+	if _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("without blocks: %v", err)
+	}
+	_ = e.DB.SaveTemplateText(ctx, id, store.LaidOut{Hash: "h1", Text: "one", Doc: []byte(`{"blocks":[]}`)})
+	_ = e.DB.SaveTemplateText(ctx, id, store.LaidOut{Hash: "h2", Text: "two", Doc: []byte(`{"blocks":[]}`)})
+	if l, err := e.DB.TemplateText(ctx, id); err != nil || l.Hash != "h2" || l.Text != "two" || string(l.Doc) != `{"blocks": []}` {
+		t.Fatalf("kept: %+v %v", l, err)
 	}
 }
 
@@ -85,15 +90,15 @@ func TestRecommendationsTemplateAndText(t *testing.T) {
 		t.Fatalf("settings: %+v %v", cs, err)
 	}
 	id := addPatientAppt(t, e, u, nil, store.StatusDone, time.Now())
-	if _, _, err := e.DB.RecommendationsText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.DB.RecommendationsText(ctx, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("none yet: %v", err)
 	}
-	_ = e.DB.SaveRecommendationsText(ctx, id, "h1", "one")
-	_ = e.DB.SaveRecommendationsText(ctx, id, "h2", "two")
-	if h, text, err := e.DB.RecommendationsText(ctx, id); err != nil || h != "h2" || text != "two" {
-		t.Fatalf("kept: %q %q %v", h, text, err)
+	_ = e.DB.SaveRecommendationsText(ctx, id, store.LaidOut{Hash: "h1", Text: "one", Doc: []byte(`{"blocks":[]}`)})
+	_ = e.DB.SaveRecommendationsText(ctx, id, store.LaidOut{Hash: "h2", Text: "two", Doc: []byte(`{"blocks":[]}`)})
+	if l, err := e.DB.RecommendationsText(ctx, id); err != nil || l.Hash != "h2" || l.Text != "two" || string(l.Doc) != `{"blocks": []}` {
+		t.Fatalf("kept: %+v %v", l, err)
 	}
-	if _, _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
+	if _, err := e.DB.TemplateText(ctx, id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("the card's laid-out text is apart: %v", err)
 	}
 }

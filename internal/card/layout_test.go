@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,37 +15,93 @@ import (
 	"github.com/nikenesx/aura-server/internal/llm"
 )
 
-func TestLayout(t *testing.T) {
-	m := &fakeModel{reply: `{"text": "  Жалобы: зуд\nАнамнез: —  "}`}
-	g := NewGenerator(m, VetAppointment)
-	got, err := g.Layout(context.Background(), "Жалобы:\nАнамнез:", "Жалобы: зуд", "")
-	if err != nil || got != "Жалобы: зуд\nАнамнез: —" {
-		t.Fatalf("layout: %q, %v", got, err)
-	}
-	// The model sees both the template and the card, and the rule not to invent.
-	if len(m.messages) != 2 || !strings.Contains(m.messages[0].Content, "ТОЛЬКО из КАРТЫ") ||
-		!strings.Contains(m.messages[1].Content, "ШАБЛОН:\nЖалобы:\nАнамнез:") || !strings.Contains(m.messages[1].Content, "КАРТА:\nЖалобы: зуд") {
-		t.Fatalf("prompt: %+v", m.messages)
-	}
+// layoutModel answers the questions of a layout: fields by a piece of their
+// question, facts by a piece of the fact (the piece of the question it goes
+// to). What is not listed gets "—", or 0.
+type layoutModel struct {
+	mu     sync.Mutex
+	slots  map[string]string // question piece -> `"answer":…,"card":…,"phrases":…`
+	assign map[string]string // fact piece -> question piece
+	err    error
+	asks   []string // the user message of each call
+	sizes  []int    // fields per batch
 }
 
-func TestLayoutRefusesNothingToLayOut(t *testing.T) {
-	g := NewGenerator(&fakeModel{reply: `{"text": " "}`}, VetAppointment)
-	if _, err := g.Layout(context.Background(), "", "card", ""); !errors.Is(err, ErrEmptyLayout) {
-		t.Fatalf("no template: %v", err)
+var askedField = regexp.MustCompile(`(?m)^Поле (\d+)[^\n]*`)
+
+func (m *layoutModel) JSONStream(_ context.Context, messages []llm.Message, name string, schema any, _ llm.Sampling, _ func(int)) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
 	}
-	if _, err := g.Layout(context.Background(), "tpl", "  ", ""); !errors.Is(err, ErrEmptyLayout) {
-		t.Fatalf("no card: %v", err)
+	user := messages[1].Content
+	m.asks = append(m.asks, user)
+	fields := askedField.FindAllStringSubmatch(user, -1)
+	if name == "fact_fields" {
+		got := map[string]int{}
+		_, facts, _ := strings.Cut(user, "ЗАПИСИ:\n")
+		for _, line := range strings.Split(strings.TrimSpace(facts), "\n") {
+			n, text, _ := strings.Cut(line, ". ")
+			got[n] = 0
+			for piece, question := range m.assign {
+				for _, f := range fields {
+					if strings.Contains(text, piece) && strings.Contains(f[0], question) {
+						got[n], _ = strconv.Atoi(f[1])
+					}
+				}
+			}
+		}
+		return json.Marshal(got)
 	}
-	if _, err := g.Layout(context.Background(), "tpl", "card", ""); !errors.Is(err, ErrEmptyLayout) {
-		t.Fatalf("empty answer: %v", err)
+	m.sizes = append(m.sizes, len(fields))
+	var items []string
+	for _, f := range fields {
+		body := `"answer":"—","card":[],"phrases":[]`
+		for piece, a := range m.slots {
+			if strings.Contains(f[0], piece) {
+				body = a
+			}
+		}
+		items = append(items, `{"n":`+f[1]+`,`+body+`}`)
 	}
+	return json.RawMessage(`{"slots":[` + strings.Join(items, ",") + `]}`), nil
 }
 
-func TestLayoutHash(t *testing.T) {
-	base := LayoutHash("tpl", "card", "")
-	if base != LayoutHash("tpl", "card", "") || base == LayoutHash("tpl2", "card", "") || base == LayoutHash("tpl", "card2", "") || base == LayoutHash("tpl", "card", "речь") {
-		t.Fatal("the hash must follow both the template and the card")
+func said(answer, card, phrases string) string {
+	return fmt.Sprintf(`"answer":%q,"card":[%s],"phrases":[%s]`, answer, card, phrases)
+}
+
+// testCard is a card with the given fields: a value, or items for a list.
+func testCard(fields ...FieldValue) *Card {
+	return &Card{Template: VetAppointment.ID, Sections: []SectionValue{{Fields: fields}}}
+}
+
+func val(key, title, value string, sources ...int) FieldValue {
+	return FieldValue{Key: key, Title: title, Value: &value, Sources: sources}
+}
+
+func list(key, title string, items ...Item) FieldValue {
+	return FieldValue{Key: key, Title: title, List: true, Items: items}
+}
+
+func layOutCard(t *testing.T, m *layoutModel, tpl string, c *Card, lines ...string) *Doc {
+	t.Helper()
+	r := LayoutRequest{Kind: KindCard, Template: tpl, Card: c}
+	for _, l := range lines {
+		r.Lines = append(r.Lines, Line{Speaker: "s0", Text: l})
+	}
+	d, err := NewGenerator(m, VetAppointment).Layout(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func wantText(t *testing.T, d *Doc, want string) {
+	t.Helper()
+	if got := d.Text(); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -70,21 +126,18 @@ const clinicTemplate = `На что жалуется хозяин животно
 {{{textarea}}}
 `
 
-func TestParseSlots(t *testing.T) {
-	slots := parseSlots(clinicTemplate)
+func TestParsePlaceholders(t *testing.T) {
+	slots, _ := parseTemplate(clinicTemplate)
 	if len(slots) != 8 {
 		t.Fatalf("want 8 slots, got %d: %+v", len(slots), slots)
 	}
-	wantLabel := map[int]string{
+	for i, want := range map[int]string{
 		0: "На что жалуется хозяин животного сейчас:",
 		2: "Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!",
-		3: "АНАМНЕЗ БОЛЕЗНИ\n\nФИЗИКАЛЬНЫЙ ОСМОТР:\n\nРинит:",
 		4: "Конъюнктивит:",
-		5: `Аускультация ДС: верхний отдел патология\норма`,
 		6: "нижний отдел патология/норма",
-	}
-	for i, want := range wantLabel {
-		if slots[i].label != want {
+	} {
+		if lastLine(slots[i].label) != want {
 			t.Errorf("slot %d label %q, want %q", i, slots[i].label, want)
 		}
 	}
@@ -93,15 +146,27 @@ func TestParseSlots(t *testing.T) {
 	}
 }
 
-func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
-	slots := parseSlots(clinicTemplate)
-	answers := []string{"Зуд\nи покраснение", " ", "—", "нет", "есть", "норма", "норма\nнорма", ""}
-	got := fillTemplate(clinicTemplate, slots, answers)
-	// The template's own words, notes and order are untouched; only the placeholders change.
+// A template without placeholders is split into fields too, and filled without
+// rewriting the clinic's own words.
+func TestParseFreeTemplate(t *testing.T) {
+	const tpl = "Диета:\n\nПрепараты:"
+	slots, tail := parseTemplate(tpl)
+	if len(slots) != 2 || slots[0].label != "Диета:" || slots[1].label != "Препараты:" {
+		t.Fatalf("slots: %+v", slots)
+	}
+	if got := buildDoc(slots, tail, make([]slotAnswer, 2)).Text(); got != "Диета: —\n\nПрепараты: —" {
+		t.Fatalf("empty: %q", got)
+	}
+}
+
+func TestLayoutKeepsTheTemplateText(t *testing.T) {
+	c := testCard(val("complaints", "Жалобы", "зуд; покраснение", 0))
+	d := layOutCard(t, &layoutModel{}, clinicTemplate, c, "у неё зуд и покраснение")
+	got := d.Text()
 	for _, keep := range []string{
-		"На что жалуется хозяин животного сейчас:\nЗуд\nи покраснение\nСколько времени назад заметил:\n—\n",
+		"На что жалуется хозяин животного сейчас:\nзуд; покраснение\nСколько времени назад заметил:\n—\n",
 		"Дегельминтизация (дата, препарат): НАЗНАЧИТЬ В РЕКОМЕНДАЦИЯХ!!!!\n—\n",
-		"Ринит: нет\n", "Конъюнктивит: есть\n", "верхний отдел норма\n", "нижний отдел норма; норма\nОсмотр:\n—",
+		"Ринит: —", "верхний отдел —", "нижний отдел —", "Осмотр:\n—",
 	} {
 		if !strings.Contains(got, keep) {
 			t.Errorf("missing %q in:\n%s", keep, got)
@@ -110,73 +175,114 @@ func TestFillTemplateKeepsTheTemplateText(t *testing.T) {
 	if strings.Contains(got, "{{{") {
 		t.Fatalf("a placeholder is left:\n%s", got)
 	}
-	if !strings.HasSuffix(got, "Осмотр:\n—") {
-		t.Fatalf("tail: %q", got[len(got)-30:])
+}
+
+// Every filled field points at the very phrase it came from, not at all the
+// phrases of the card's field.
+func TestLayoutLinksEachFieldToItsPhrases(t *testing.T) {
+	c := testCard(
+		val("complaints", "Жалобы", "чешется ухо", 1),
+		val("examination", "Данные осмотра", "лимфоузлы не увеличены; кожа без покраснений", 2, 3),
+	)
+	d := layOutCard(t, &layoutModel{}, "Жалобы:\n{{{textarea}}}\nЛимфоузлы:\n{{{textarea}}}\nСостояние кожи:\n{{{textarea}}}", c,
+		"здравствуйте", "у кота чешется ухо", "так, лимфоузлы не увеличены", "кожа чистая, без покраснений")
+	wantText(t, d, "Жалобы:\nчешется ухо\nЛимфоузлы:\nлимфоузлы не увеличены\nСостояние кожи:\nкожа без покраснений")
+	for i, want := range [][]int{{1}, {2}, {3}} {
+		if !slices.Equal(d.Blocks[i].Sources, want) {
+			t.Errorf("block %d sources %v, want %v", i, d.Blocks[i].Sources, want)
+		}
+	}
+	if d.Blocks[0].Key != "complaints" || !slices.Contains(d.Blocks[1].Fields, "examination") {
+		t.Fatalf("blocks must name their card fields: %+v", d.Blocks)
 	}
 }
 
-func TestLayoutFillsSlotsFromTheCard(t *testing.T) {
-	m := &fakeModel{reply: slotsReply("Зуд", "2 недели", "—", "нет", "—", "—", "—", "Чистые уши")}
-	g := NewGenerator(m, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "Жалобы: зуд 2 недели\nДанные осмотра: ринита нет, чистые уши", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(got, "На что жалуется хозяин животного сейчас:\nЗуд\n") || !strings.Contains(got, "Ринит: нет") {
-		t.Fatalf("filled:\n%s", got)
-	}
-	// The model sees the fields as a numbered list and the card, and answers by count.
-	user := m.messages[1].Content
-	if !strings.Contains(user, "Поле 1 (абзац): «На что жалуется") || !strings.Contains(user, "Поле 4 (строка): «АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:»") || !strings.Contains(user, "КАРТА:\n[К1] Жалобы: зуд 2 недели") {
-		t.Fatalf("prompt:\n%s", user)
-	}
-	props := m.schema.(map[string]any)["properties"].(map[string]any)["slots"].(map[string]any)
-	if props["minItems"] != 8 || props["maxItems"] != 8 {
-		t.Fatalf("schema: %v", props)
-	}
-	// A short answer list is padded with dashes instead of failing the copy.
-	m2 := &fakeModel{reply: slotsReply("Зуд")}
-	got, err = NewGenerator(m2, VetAppointment).Layout(context.Background(), clinicTemplate, "card", "")
-	if err != nil || !strings.Contains(got, "Сколько времени назад заметил:\n—") {
-		t.Fatalf("short answer: %v\n%s", err, got)
+// The card's words go in as they are: a model asked again has turned «не
+// увеличены» into «увеличены».
+func TestLayoutDoesNotAskForWhatTheCardSays(t *testing.T) {
+	m := &layoutModel{slots: map[string]string{"Лимфоузлы": said("увеличены", "1", "")}}
+	c := testCard(val("examination", "Данные осмотра", "лимфоузлы не увеличены, подвижные", 0))
+	d := layOutCard(t, m, "Лимфоузлы:\n{{{textarea}}}", c, "лимфоузлы не увеличены, подвижные")
+	wantText(t, d, "Лимфоузлы:\nлимфоузлы не увеличены, подвижные")
+	if len(m.asks) != 0 {
+		t.Fatalf("the model was asked: %v", m.asks)
 	}
 }
 
-// slotsReply is what the model answers: one {n, answer} per field, in order.
-func slotsReply(answers ...string) string {
-	var items []string
-	for i, a := range answers {
-		b, _ := json.Marshal(map[string]any{"n": i + 1, "answer": a, "card": []int{1, 2}, "phrases": []int{}})
-		items = append(items, string(b))
+func TestLayoutDropsReadyChoicesNobodySpokeOf(t *testing.T) {
+	tpl := "Рвота: да/нет {{{textfield}}}\nДиарея: да/нет {{{textfield}}}\nТургор: патология/норма {{{textfield}}}"
+	m := &layoutModel{slots: map[string]string{
+		"Рвота":  said("нет", "", "1"),
+		"Диарея": said("нет", "1", ""),
+		"Тургор": said("норма", "", "3"),
+	}}
+	c := testCard(val("complaints", "Жалобы", "хромает", 2))
+	d := layOutCard(t, m, tpl, c, "рвоты не было", "понятно", "хромает", "садитесь сюда", "спасибо", "до свидания")
+	wantText(t, d, "Рвота: нет\nДиарея: —\nТургор: —")
+	if !slices.Equal(d.Blocks[0].Sources, []int{0}) {
+		t.Fatalf("a ready word points at where it was said: %v", d.Blocks[0].Sources)
 	}
-	return `{"slots": [` + strings.Join(items, ",") + `]}`
+}
+
+func TestLayoutDropsWhatItsSourcesDoNotSay(t *testing.T) {
+	tpl := "ЧСС: {{{textfield}}}\nЧДД: {{{textfield}}}\nЧто беспокоит владельца сильнее:\n{{{textarea}}}"
+	m := &layoutModel{slots: map[string]string{
+		"ЧСС":       said("84", "1", ""),
+		"беспокоит": said("кашель; пневмоторакс", "", "2"),
+	}}
+	c := testCard(val("examination", "Данные осмотра", "дыхание 84 в минуту", 0))
+	d := layOutCard(t, m, tpl, c, "дыхание восемьдесят четыре в минуту", "сильнее всего беспокоит кашель")
+	wantText(t, d, "ЧСС: —\nЧДД: дыхание 84 в минуту\nЧто беспокоит владельца сильнее:\nкашель")
+}
+
+// What was before the visit, what was done on it and what is prescribed home
+// stay apart.
+func TestLayoutKeepsEachFieldToItsCardFields(t *testing.T) {
+	tpl := "Лечение, проведенное ранее:\n{{{textarea}}}\nКакие препараты принимает на постоянной основе:\n{{{textarea}}}\n" +
+		"Проведенные манипуляции и лечение на приёме:\n{{{textarea}}}\nОСМОТР ПОЛОСТИ ПАСТИ:\n{{{textarea}}}"
+	c := testCard(
+		val("anamnesis", "Анамнез", "получал энроксил", 0),
+		val("examination", "Данные осмотра", "глаз течёт", 1),
+		list("tests", "Рекомендованные исследования", Item{Text: "рентген сделан", Sources: []int{2}}),
+		list("recommendations", "Рекомендации", Item{Text: "Энроксил 0,07 мл 7 дней", Sources: []int{3}}),
+	)
+	m := &layoutModel{slots: map[string]string{
+		"постоянной основе": said("Энроксил 0,07 мл 7 дней", "4", ""),
+		"на приёме":         said("рентген сделан; Энроксил 0,07 мл 7 дней", "3,4", ""),
+		"ПОЛОСТИ":           said("глаз течёт", "2", ""),
+	}}
+	d := layOutCard(t, m, tpl, c, "получал энроксил", "глаз течёт", "рентген сделан", "Энроксил 0,07 мл 7 дней")
+	wantText(t, d, "Лечение, проведенное ранее:\nполучал энроксил\nКакие препараты принимает на постоянной основе:\n—\n"+
+		"Проведенные манипуляции и лечение на приёме:\nрентген сделан\nОСМОТР ПОЛОСТИ ПАСТИ:\n—")
+	// The eye has no field here: it is told, not lost.
+	if len(d.Rest) != 1 || !strings.Contains(d.Rest[0].Text, "глаз течёт") || !slices.Equal(d.Rest[0].Sources, []int{1}) {
+		t.Fatalf("rest: %+v", d.Rest)
+	}
+}
+
+// A fact no answer took is put by the model's choice of field only where it may
+// go, and into "additional" fields otherwise.
+func TestLayoutPlacesWhatIsLeft(t *testing.T) {
+	c := testCard(
+		val("anamnesis", "Анамнез", "живёт в квартире; осмотр стоматолога год назад", 0, 1),
+		val("examination", "Данные осмотра", "желудок полный", 2),
+	)
+	m := &layoutModel{assign: map[string]string{"желудок": "границу"}}
+	d := layOutCard(t, m, "Выезжало ли животное за границу:\n{{{textarea}}}\nАреал обитания:\n{{{textarea}}}\nДополнительные наводящие вопросы:\n{{{textarea}}}", c,
+		"живёт в квартире", "осмотр у стоматолога был год назад", "желудок полный")
+	wantText(t, d, "Выезжало ли животное за границу:\n—\nАреал обитания:\nживёт в квартире\nДополнительные наводящие вопросы:\nосмотр стоматолога год назад")
+	if len(d.Rest) != 1 || !strings.Contains(d.Rest[0].Text, "желудок") {
+		t.Fatalf("rest: %+v", d.Rest)
+	}
 }
 
 func TestLayoutDropsAnEchoedQuestion(t *testing.T) {
-	// A model that repeats the question instead of answering must not put it into the card.
-	echo := []string{
-		"1. [абзац] На что жалуется хозяин животного сейчас:",
-		"Поле 2 (абзац): «Сколько времени назад заметил:»",
-		"Сколько времени назад заметил:",
-		"4. [строка] АНАМНЕЗ БОЛЕЗНИ ФИЗИКАЛЬНЫЙ ОСМОТР: Ринит:",
-		"[строка]", "", "норма", "Чистые уши",
-	}
-	g := NewGenerator(&fakeModel{reply: slotsReply(echo...)}, VetAppointment)
-	got, err := g.Layout(context.Background(), clinicTemplate, "Осмотр: чистые уши", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(got, "[абзац]") || strings.Contains(got, "[строка]") || strings.Contains(got, "Поле ") {
-		t.Fatalf("an echoed question reached the card:\n%s", got)
-	}
-	for _, want := range []string{
-		"На что жалуется хозяин животного сейчас:\n—\nСколько времени назад заметил:\n—\n",
-		"Ринит: —", "Аускультация ДС: верхний отдел —", "нижний отдел норма\nОсмотр:\nЧистые уши",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("missing %q in:\n%s", want, got)
-		}
-	}
+	m := &layoutModel{slots: map[string]string{
+		"Цель визита": said("1. [абзац] Цель визита:", "1", ""),
+		"Повод":       said("Цель визита:", "1", ""),
+	}}
+	d := layOutCard(t, m, "Цель визита:\n{{{textarea}}}\nПовод:\n{{{textarea}}}", testCard(val("pet_name", "Питомец", "Муся", 0)), "Муся")
+	wantText(t, d, "Цель визита:\n—\nПовод:\n—")
 }
 
 func TestCleanAnswerKeepsRealAnswers(t *testing.T) {
@@ -194,119 +300,81 @@ func TestCleanAnswerKeepsRealAnswers(t *testing.T) {
 	}
 }
 
-// batchModel answers every batch with a dash per field and remembers what it was asked.
-type batchModel struct {
-	mu    sync.Mutex
-	asks  []string
-	sizes []int
-}
-
-func (b *batchModel) JSONStream(_ context.Context, messages []llm.Message, _ string, schema any, _ llm.Sampling, _ func(int)) (json.RawMessage, error) {
-	n := schema.(map[string]any)["properties"].(map[string]any)["slots"].(map[string]any)["maxItems"].(int)
-	user := messages[1].Content
-	b.mu.Lock()
-	b.asks = append(b.asks, user)
-	b.sizes = append(b.sizes, n)
-	b.mu.Unlock()
-	// The field numbers asked for: "Поле N (".
-	var items []string
-	for _, m := range regexp.MustCompile(`Поле (\d+) \(`).FindAllStringSubmatch(user, -1) {
-		items = append(items, `{"n":`+m[1]+`,"answer":"ответ `+m[1]+`","card":[1],"phrases":[]}`)
-	}
-	return json.RawMessage(`{"slots":[` + strings.Join(items, ",") + `]}`), nil
-}
-
 func TestLayoutSplitsFieldsIntoBatchesAndShowsTheTranscript(t *testing.T) {
 	var tpl strings.Builder
-	for i := 1; i <= 30; i++ {
-		fmt.Fprintf(&tpl, "Вопрос %d:\n{{{textarea}}}\n", i)
+	m := &layoutModel{slots: map[string]string{}}
+	names := strings.Split("альфа бета гамма дельта эпсилон дзета тета йота каппа лямбда омикрон сигма тау ипсилон омега кси пси фи хи ро мю ню эта ита вав кап лам мем нун самех", " ")
+	for _, n := range names {
+		fmt.Fprintf(&tpl, "Графа %s:\n{{{textarea}}}\n", n)
+		m.slots["Графа "+n+":"] = said("ответ "+n, "", "1")
 	}
-	m := &batchModel{}
-	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl.String(), "ответы: ответ 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30", "врач: ЧСС 120")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sort.Ints(m.sizes) // the batches run side by side
-	if len(m.asks) != 3 || m.sizes[0] != 6 || m.sizes[1] != 12 || m.sizes[2] != 12 {
+	d := layOutCard(t, m, tpl.String(), testCard(val("pet_name", "Питомец", "Муся")), "ответ "+strings.Join(names, " "))
+	slices.Sort(m.sizes) // the batches run side by side
+	if !slices.Equal(m.sizes, []int{6, 12, 12}) {
 		t.Fatalf("batches: %v", m.sizes)
 	}
 	for _, ask := range m.asks {
-		if !strings.Contains(ask, "РАСШИФРОВКА:\n[Р1] врач: ЧСС 120") {
+		if !strings.Contains(ask, "РАСШИФРОВКА:\n[Р1] s0: ответ альфа") {
 			t.Fatalf("no transcript:\n%s", ask)
 		}
 	}
-	// Every field gets its own answer, whatever batch it was in.
-	for _, want := range []string{"Вопрос 1:\nответ 1\n", "Вопрос 13:\nответ 13\n", "Вопрос 30:\nответ 30"} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("missing %q in:\n%s", want, got)
+	for i, n := range names {
+		if d.Blocks[i].Value != "ответ "+n {
+			t.Fatalf("field %d: %q", i+1, d.Blocks[i].Value)
 		}
 	}
 }
 
-func TestTranscriptText(t *testing.T) {
-	got := TranscriptText(
-		json.RawMessage(`{"phrases":[{"speaker":"s0","text":"ЧСС 120"},{"speaker":"s1","text":" Чешется "}]}`),
-		json.RawMessage(`{"s0":"doctor","s1":"owner"}`))
-	if got != "врач: ЧСС 120\nвладелец: Чешется" {
-		t.Fatalf("got %q", got)
+// A model that loops writes a citation hundreds of digits long. It costs the
+// citation, not the card.
+func TestLayoutSurvivesARunawayNumber(t *testing.T) {
+	m := &layoutModel{slots: map[string]string{"Повод": said("прививка", strings.Repeat("12", 200), "1")}}
+	d := layOutCard(t, m, "Повод:\n{{{textarea}}}", testCard(val("pet_name", "Питомец", "Муся")), "пришли на прививка")
+	wantText(t, d, "Повод:\nпрививка")
+}
+
+func TestLayoutRefusesNothingToLayOut(t *testing.T) {
+	g := NewGenerator(&layoutModel{}, VetAppointment)
+	for _, r := range []LayoutRequest{{Card: testCard()}, {Template: "tpl"}} {
+		if _, err := g.Layout(context.Background(), r); !errors.Is(err, ErrEmptyLayout) {
+			t.Fatalf("%+v: %v", r, err)
+		}
 	}
-	if TranscriptText(json.RawMessage(`nope`), nil) != "" {
+}
+
+func TestLayoutHash(t *testing.T) {
+	base := LayoutRequest{Kind: KindCard, Template: "tpl", Card: testCard(val("complaints", "Жалобы", "зуд"))}
+	same := base
+	same.Lines, same.Roles = []Line{}, map[string]string{}
+	// The doctor's final text is not what the template is filled from.
+	edited := *base.Card
+	edited.Text, edited.TextEdited, edited.TextDoc = "своё", true, &Doc{}
+	written := base
+	written.Card = &edited
+	if base.Hash() != same.Hash() || base.Hash() != written.Hash() {
+		t.Fatal("the same input must keep the hash")
+	}
+	tpl, kind, card, lines := base, base, base, base
+	tpl.Template = "tpl2"
+	kind.Kind = KindRecommendations
+	card.Card = testCard(val("complaints", "Жалобы", "кашель"))
+	lines.Lines = []Line{{Text: "речь"}}
+	for _, r := range []LayoutRequest{tpl, kind, card, lines} {
+		if r.Hash() == base.Hash() {
+			t.Fatalf("the hash must follow %+v", r)
+		}
+	}
+}
+
+func TestTranscriptPhrases(t *testing.T) {
+	lines, roles := TranscriptPhrases(
+		json.RawMessage(`{"phrases":[{"speaker":"s0","text":"ЧСС 120"},{"speaker":"s1","text":"Чешется"}]}`),
+		json.RawMessage(`{"s0":"doctor"}`))
+	if len(lines) != 2 || lines[1] != (Line{"s1", "Чешется"}) || roles["s0"] != "doctor" {
+		t.Fatalf("got %v %v", lines, roles)
+	}
+	if lines, _ := TranscriptPhrases(json.RawMessage(`nope`), nil); lines != nil {
 		t.Fatal("an unreadable transcript is empty")
-	}
-}
-
-func TestFillTemplateDropsReadyChoices(t *testing.T) {
-	tpl := "Рвота: да/нет {{{textfield}}}\nверхний отдел патология\\норма {{{textfield}}}\nнижний отдел патология/норма  {{{textfield}}}\nРинит: {{{textfield}}}\nЛимфоузлы: патология/норма, размер\n{{{textarea}}}"
-	slots := parseSlots(tpl)
-	got := fillTemplate(tpl, slots, []string{"да", "норма", "", "нет", "без патологии"})
-	want := "Рвота: да\nверхний отдел норма\nнижний отдел —\nРинит: нет\nЛимфоузлы: патология/норма, размер\nбез патологии"
-	if got != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestLayoutDropsWhatItsSourcesDoNotSay(t *testing.T) {
-	tpl := "ЧСС: {{{textfield}}}\nЧДД: {{{textfield}}}\nЛечение ранее:\n{{{textarea}}}\nКомментарии:\n{{{textarea}}}\nРинит: {{{textfield}}}"
-	reply := `{"slots":[
-		{"n":1,"answer":"84","card":[2],"phrases":[]},
-		{"n":2,"answer":"84","card":[2],"phrases":[]},
-		{"n":3,"answer":"ингаляции Пульмикорт","card":[4],"phrases":[]},
-		{"n":4,"answer":"микоплазмоз; пневмоторакс; сердечная недостаточность","card":[3],"phrases":[]},
-		{"n":5,"answer":"да","card":[],"phrases":[]}]}`
-	card := "Жалобы: кашель\nДанные осмотра: дыхание 84 в минуту\nДифференциальный диагноз: микоплазмоз\nАнамнез: ингаляции Пульмикорт делали"
-	got, err := NewGenerator(&fakeModel{reply: reply}, VetAppointment).Layout(context.Background(), tpl, card, "владелец: ингаляции Пульмикорт делали две недели")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "ЧСС: —\nЧДД: 84\nЛечение ранее:\nингаляции Пульмикорт\nКомментарии:\nмикоплазмоз\nРинит: —"
-	if got != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestLayoutKeepsEachFieldToItsCardFields(t *testing.T) {
-	tpl := "Лечение, проведенное ранее:\n{{{textarea}}}\nКакие препараты принимает на постоянной основе:\n{{{textarea}}}\n" +
-		"Проведенные манипуляции и лечение на приёме:\n{{{textarea}}}\nОСМОТР ПОЛОСТИ ПАСТИ:\n{{{textarea}}}\nВзяты анализы:\n{{{textarea}}}"
-	card := "Жалобы: возобновился кашель\nАнамнез: получал энроксил\nДанные осмотра: глаз течёт; зубы чистые\nДиагноз: бронхопневмония\n" +
-		"Рекомендованные исследования: рентген — сделано\nРекомендации:\n1) Энроксил 0,07 мл 7 дней"
-	reply := `{"slots":[
-		{"n":1,"answer":"возобновился кашель","card":[1],"phrases":[]},
-		{"n":2,"answer":"Энроксил 0,07 мл 7 дней","card":[7],"phrases":[]},
-		{"n":3,"answer":"рентген — сделано; Энроксил 0,07 мл 7 дней","card":[5,7],"phrases":[]},
-		{"n":4,"answer":"глаз течёт","card":[3],"phrases":[]},
-		{"n":5,"answer":"бронхопневмония","card":[4],"phrases":[]}]}`
-	m := &fakeModel{reply: reply}
-	got, err := NewGenerator(m, VetAppointment).Layout(context.Background(), tpl, card, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "Лечение, проведенное ранее:\n—\nКакие препараты принимает на постоянной основе:\n—\n" +
-		"Проведенные манипуляции и лечение на приёме:\nрентген — сделано\nОСМОТР ПОЛОСТИ ПАСТИ:\n—\nВзяты анализы:\n—"
-	if got != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
-	}
-	if !strings.Contains(m.messages[1].Content, "«Лечение, проведенное ранее:» — бери только из: Анамнез\n") {
-		t.Fatalf("prompt:\n%s", m.messages[1].Content)
 	}
 }
 
@@ -327,18 +395,117 @@ func TestRuleFor(t *testing.T) {
 	}
 }
 
-func TestLayoutKeepsThePiecesAboutTheField(t *testing.T) {
-	tpl := "Положение тела в пространстве (габитус):\n{{{textarea}}}\nКакие препараты принимает на постоянной основе:\n{{{textarea}}}"
-	card := "Анамнез: лечился энроксилом; наполнитель заменён\nДанные осмотра: состояние удовлетворительное; слизистые розовые"
-	reply := `{"slots":[
-		{"n":1,"answer":"состояние удовлетворительное; слизистые розовые","card":[2],"phrases":[]},
-		{"n":2,"answer":"лечился энроксилом; наполнитель заменён","card":[1],"phrases":[]}]}`
-	got, err := NewGenerator(&fakeModel{reply: reply}, VetAppointment).Layout(context.Background(), tpl, card, "")
+func TestHasStem(t *testing.T) {
+	if hasStem("понос", []string{"нос"}) || !hasStem("из носа", []string{"нос"}) || !hasStem("Дёсны", []string{"десн"}) {
+		t.Fatal("a stem begins a word, in any case, with ё as е")
+	}
+}
+
+func TestSegments(t *testing.T) {
+	const text = "лимфоузлы — мягкие, подвижные, дёсны красные; слизистые розовые"
+	if got := segments(text, []string{"лимфоуз"}, nil); got != "лимфоузлы — мягкие, подвижные" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDropUnknown(t *testing.T) {
+	for in, want := range map[string]string{
+		"ЧСС — не указана":                         "",
+		"зуд; анализы — не указаны, рвоты, поноса": "зуд",
+		"вакцинирован, дата не указана":            "вакцинирован",
+		"всё хорошо":                               "всё хорошо",
+	} {
+		if got := dropUnknown(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+}
+
+func layOutRecommendations(t *testing.T, m *layoutModel, tpl string, c *Card) *Doc {
+	t.Helper()
+	d, err := NewGenerator(m, VetAppointment).Layout(context.Background(), LayoutRequest{Kind: KindRecommendations, Template: tpl, Card: c})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "Положение тела в пространстве (габитус):\nсостояние удовлетворительное\nКакие препараты принимает на постоянной основе:\nлечился энроксилом"
-	if got != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	return d
+}
+
+// The model only picks fields: every prescription reaches the owner word for
+// word, whatever the template asks and whatever the model answers.
+func TestRecommendationsAreNeverLost(t *testing.T) {
+	c := testCard(
+		val("diagnosis", "Диагноз", "отит"),
+		list("recommendations", "Рекомендации",
+			Item{Text: "Синулокс 50 мг 2 раза в день 7 дней"}, Item{Text: "сухой корм убрать"}, Item{Text: "носить воротник"}, Item{Text: "капли в уши 10 дней"}))
+	const tpl = "Диета:\n\nПрепараты:"
+
+	d := layOutRecommendations(t, &layoutModel{assign: map[string]string{"корм": "Диета", "воротник": "Препараты"}}, tpl, c)
+	wantText(t, d, "Диета: сухой корм убрать\n\nПрепараты:\n1) Синулокс 50 мг 2 раза в день 7 дней\n2) капли в уши 10 дней\n\nДругие рекомендации:\nносить воротник")
+
+	// A model that places nothing loses nothing.
+	text := layOutRecommendations(t, &layoutModel{}, tpl, c).Text()
+	for _, want := range []string{"Синулокс 50 мг 2 раза в день 7 дней", "сухой корм убрать", "носить воротник", "капли в уши 10 дней"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lost %q:\n%s", want, text)
+		}
+	}
+	// The diagnosis goes only where it is asked for.
+	if strings.Contains(text, "отит") {
+		t.Fatalf("unasked diagnosis:\n%s", text)
+	}
+}
+
+func TestOwnDoc(t *testing.T) {
+	c := testCard(val("complaints", "Жалобы", "зуд", 1), val("diagnosis", "Диагноз", "отит", 2),
+		list("recommendations", "Рекомендации", Item{Text: "капли", Sources: []int{5}}, Item{Text: "мазь", Sources: []int{4}}))
+	wantText(t, OwnDoc(c, KindCard), "Жалобы: зуд\nДиагноз: отит\nРекомендации:\n1) капли\n2) мазь")
+	d := OwnDoc(c, KindRecommendations)
+	wantText(t, d, "Диагноз: отит\nРекомендации:\n1) капли\n2) мазь")
+	if !slices.Equal(d.Blocks[1].Sources, []int{4, 5}) {
+		t.Fatalf("sources: %v", d.Blocks[1].Sources)
+	}
+}
+
+// The next visit's history and the review read what the doctor left in the
+// blocks, not the model's draft under them.
+func TestEffective(t *testing.T) {
+	c := testCard(val("complaints", "Жалобы", "зуд"), val("diagnosis", "Диагноз", "отит"),
+		list("recommendations", "Рекомендации", Item{Text: "капли", Sources: []int{5}}, Item{Text: "мазь"}))
+	c.TextEdited, c.RecommendationsEdited = true, true
+	c.TextDoc = &Doc{Blocks: []Block{
+		{Head: "Жалобы:", Key: "complaints", Value: "кашель", Edited: true},
+		{Head: "\nДиагноз:", Key: "diagnosis", Value: "не тронуто"},
+		{Head: "\nАппетит:", Value: "хороший", Edited: true},
+	}}
+	c.RecommendationsDoc = &Doc{Blocks: []Block{{Head: "Препараты:", Key: "recommendations", Value: "1) капли\n2) таблетки", Edited: true}}}
+	f := c.Effective().Sections[0].Fields
+	if *f[0].Value != "кашель" || *f[1].Value != "отит" {
+		t.Fatalf("values: %q %q", *f[0].Value, *f[1].Value)
+	}
+	if len(f[2].Items) != 2 || f[2].Items[0].Text != "капли" || !slices.Equal(f[2].Items[0].Sources, []int{5}) || f[2].Items[1].Text != "таблетки" {
+		t.Fatalf("items: %+v", f[2].Items)
+	}
+	if *c.Sections[0].Fields[0].Value != "зуд" {
+		t.Fatal("the stored card must not change")
+	}
+	if got := c.editedNotes(); got != "Аппетит: хороший" {
+		t.Fatalf("notes: %q", got)
+	}
+}
+
+func TestEditKeepsTheDoc(t *testing.T) {
+	var e Edit
+	raw := `{"sections":[],"text":"Жалобы: кашель","text_edited":true,"text_doc":{"blocks":[{"head":"Жалобы:","sep":" ","value":"кашель","sources":[1,99],"key":"complaints","edited":true}]}}`
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		t.Fatal(err)
+	}
+	c, ok := ApplyEdit(baseCard(t), e, 10)
+	if !ok || c.TextDoc == nil || !slices.Equal(c.TextDoc.Blocks[0].Sources, []int{1}) {
+		t.Fatalf("kept: %+v", c.TextDoc)
+	}
+	stored, _ := json.Marshal(c)
+	again, err := Decode(stored)
+	if err != nil || again.TextDoc == nil || !again.TextDoc.Blocks[0].Edited {
+		t.Fatalf("stored: %v %+v", err, again)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/nikenesx/aura-server/internal/card"
 )
 
 // fakeLayout answers the way a model would: the template's first line, then the card.
@@ -16,13 +18,13 @@ type fakeLayout struct {
 	err   error
 }
 
-func (f *fakeLayout) Layout(_ context.Context, template, cardText, _ string) (string, error) {
+func (f *fakeLayout) Layout(_ context.Context, r card.LayoutRequest) (*card.Doc, error) {
 	f.calls.Add(1)
 	if f.err != nil {
-		return "", f.err
+		return nil, f.err
 	}
-	first, _, _ := strings.Cut(template, "\n")
-	return first + "\n" + cardText, nil
+	first, _, _ := strings.Cut(r.Template, "\n")
+	return &card.Doc{Blocks: []card.Block{{Head: first, Sep: "\n", Value: card.Render(r.Card), Sources: []int{0}}}}, nil
 }
 
 func TestSettingsProfileAndTemplate(t *testing.T) {
@@ -85,6 +87,17 @@ func TestSettingsProfileAndTemplate(t *testing.T) {
 	}
 }
 
+// blocksOf are the blocks of a laid-out text's reply.
+func blocksOf(t *testing.T, got map[string]any) []any {
+	t.Helper()
+	doc, _ := got["doc"].(map[string]any)
+	blocks, _ := doc["blocks"].([]any)
+	if len(blocks) == 0 {
+		t.Fatalf("no blocks: %v", got)
+	}
+	return blocks
+}
+
 func TestTemplateText(t *testing.T) {
 	a := newAPI(t, 1<<20)
 	layout := &fakeLayout{}
@@ -104,6 +117,7 @@ func TestTemplateText(t *testing.T) {
 	if code != http.StatusOK || got["status"] != "no_template" || !strings.Contains(got["text"].(string), "Муся") || layout.calls.Load() != 0 {
 		t.Fatalf("no template: %d %v", code, got)
 	}
+	blocksOf(t, got) // our own form, block by block
 
 	a.jsonDo(http.MethodPut, "/v1/settings/card-template", token, map[string]string{"template": "ШАПКА\nЖалобы:"})
 	code, got = a.jsonDo(http.MethodPost, path, token, nil)
@@ -111,7 +125,10 @@ func TestTemplateText(t *testing.T) {
 		t.Fatalf("by template: %d %v", code, got)
 	}
 	// Asked again: kept, the model is not asked twice.
-	a.jsonDo(http.MethodPost, path, token, nil)
+	_, got = a.jsonDo(http.MethodPost, path, token, nil)
+	if b := blocksOf(t, got)[0].(map[string]any); b["head"] != "ШАПКА" || len(b["sources"].([]any)) != 1 {
+		t.Fatalf("kept block: %v", b)
+	}
 	if layout.calls.Load() != 1 {
 		t.Fatalf("not cached: %d calls", layout.calls.Load())
 	}
@@ -129,6 +146,7 @@ func TestTemplateText(t *testing.T) {
 	if code != http.StatusOK || got["status"] != "failed" || !strings.Contains(got["text"].(string), "Муся") {
 		t.Fatalf("failed: %d %v", code, got)
 	}
+	blocksOf(t, got)
 
 	// Another doctor's appointment is not found.
 	a.addDoctor("bob", "bob password 1")

@@ -48,18 +48,18 @@ type Store interface {
 	CreateReview(ctx context.Context, n store.NewReview) (store.Review, bool, error)
 	LatestReview(ctx context.Context, appointmentID string) (store.Review, error)
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
-	TemplateText(ctx context.Context, appointmentID string) (hash, text string, err error)
-	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
+	TemplateText(ctx context.Context, appointmentID string) (store.LaidOut, error)
+	SaveTemplateText(ctx context.Context, appointmentID string, l store.LaidOut) error
 	CardTemplateFor(ctx context.Context, clinicID string, id *string) (store.CardTemplate, error)
 	SetAppointmentCardTemplate(ctx context.Context, clinicID, appointmentID string, templateID *string) error
-	RecommendationsText(ctx context.Context, appointmentID string) (hash, text string, err error)
-	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
+	RecommendationsText(ctx context.Context, appointmentID string) (store.LaidOut, error)
+	SaveRecommendationsText(ctx context.Context, appointmentID string, l store.LaidOut) error
 }
 
-// Layouter lays a card's text out by the clinic's template. Nil when the server
+// Layouter lays a card out by the clinic's template, block by block. Nil when the server
 // runs without an LLM: the card is then copied as it is.
 type Layouter interface {
-	Layout(ctx context.Context, template, cardText, transcript string) (string, error)
+	Layout(ctx context.Context, r card.LayoutRequest) (*card.Doc, error)
 }
 
 // Patients finds the patient a recording is about and the history that goes

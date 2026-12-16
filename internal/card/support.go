@@ -59,6 +59,7 @@ func pieces(text string) (parts, seps []string) {
 
 // evidence is the transcript ready for checking: the stems of every phrase.
 type evidence struct {
+	text   []string
 	phrase []map[string]bool
 	all    map[string]bool
 	// heard is every word of the transcript, for names.
@@ -77,6 +78,7 @@ func newEvidence(lines []Line) *evidence {
 			e.heard[string(w)] = true
 		}
 		s := stems(l.Text)
+		e.text = append(e.text, l.Text)
 		e.phrase = append(e.phrase, s)
 		for k := range s {
 			e.all[k] = true
@@ -478,13 +480,21 @@ func (e *evidence) checkItem(text string, sources []int) (string, []int) {
 	}
 	var b strings.Builder
 	b.WriteString(parts[0].text)
+	unread := false
 	for _, p := range parts[1:] {
 		// A detail with a number is its number: "0,07 мл внутрь" stands when
 		// 0,07 was said, though the doctor said "выпаивать".
 		dose := digitsRe.MatchString(p.text) && e.numbersHeard(p.text) && e.namesHeard(p.text)
 		if dose || keep(p.text) {
 			b.WriteString(p.sep + p.text)
+			continue
 		}
+		unread = unread || !e.namesHeard(p.text)
+	}
+	// "При необходимости — Мелоксикам" with the name garbled in the recording
+	// is left with no drug at all: say so, instead of a prescription of nothing.
+	if unread && conditionRe.MatchString(b.String()) {
+		b.WriteString(" — " + Unread)
 	}
 	slices.Sort(backed)
 	if len(backed) == 0 {
@@ -492,6 +502,13 @@ func (e *evidence) checkItem(text string, sources []int) (string, []int) {
 	}
 	return strings.TrimSpace(b.String()), backed
 }
+
+// Unread stands for a drug's name that was said but cannot be read from the
+// recording: the doctor listens to the source and writes it in.
+const Unread = "[название препарата неразборчиво]"
+
+// conditionRe is an item that says only when to give something, not what.
+var conditionRe = regexp.MustCompile(`(?i)^\s*(?:при|если|в случае|по необходимости)(?:[^\p{L}]|$)`)
 
 func commonPrefix(a, b []rune) int {
 	n := 0

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -111,36 +112,48 @@ func (s *DB) SetUserName(ctx context.Context, userID, last, first string) error 
 	return nil
 }
 
-// TemplateText is the card laid out by the template, with the hash of what it
-// was made from. ErrNotFound when there is none.
-func (s *DB) TemplateText(ctx context.Context, appointmentID string) (hash, text string, err error) {
-	err = s.pool.QueryRow(ctx,
-		`SELECT hash, text FROM template_texts WHERE appointment_id = $1`, appointmentID).Scan(&hash, &text)
-	return hash, text, mapErr(err)
+// LaidOut is a text laid out by a clinic's template, with the hash of what it
+// was made from. Doc is the same text block by block (card.Doc).
+type LaidOut struct {
+	Hash string
+	Text string
+	Doc  json.RawMessage
+}
+
+// TemplateText is the card laid out by the template. ErrNotFound when there is
+// none, or only one from before the blocks were kept.
+func (s *DB) TemplateText(ctx context.Context, appointmentID string) (LaidOut, error) {
+	return s.laidOut(ctx, `SELECT hash, text, doc FROM template_texts WHERE appointment_id = $1 AND doc IS NOT NULL`, appointmentID)
 }
 
 // SaveTemplateText keeps the laid-out card of an appointment.
-func (s *DB) SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error {
+func (s *DB) SaveTemplateText(ctx context.Context, appointmentID string, l LaidOut) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO template_texts (appointment_id, hash, text) VALUES ($1, $2, $3)
-		 ON CONFLICT (appointment_id) DO UPDATE SET hash = EXCLUDED.hash, text = EXCLUDED.text, created_at = now()`,
-		appointmentID, hash, text)
+		`INSERT INTO template_texts (appointment_id, hash, text, doc) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (appointment_id) DO UPDATE
+		 SET hash = EXCLUDED.hash, text = EXCLUDED.text, doc = EXCLUDED.doc, created_at = now()`,
+		appointmentID, l.Hash, l.Text, l.Doc)
 	return mapErr(err)
 }
 
-// RecommendationsText is the recommendations laid out by the clinic's template,
-// with the hash of what they were made from. ErrNotFound when there are none.
-func (s *DB) RecommendationsText(ctx context.Context, appointmentID string) (hash, text string, err error) {
-	err = s.pool.QueryRow(ctx,
-		`SELECT hash, text FROM recommendation_texts WHERE appointment_id = $1`, appointmentID).Scan(&hash, &text)
-	return hash, text, mapErr(err)
+// RecommendationsText is the recommendations laid out by the clinic's template.
+// ErrNotFound as for TemplateText.
+func (s *DB) RecommendationsText(ctx context.Context, appointmentID string) (LaidOut, error) {
+	return s.laidOut(ctx, `SELECT hash, text, doc FROM recommendation_texts WHERE appointment_id = $1 AND doc IS NOT NULL`, appointmentID)
 }
 
 // SaveRecommendationsText keeps the laid-out recommendations of an appointment.
-func (s *DB) SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error {
+func (s *DB) SaveRecommendationsText(ctx context.Context, appointmentID string, l LaidOut) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO recommendation_texts (appointment_id, hash, text) VALUES ($1, $2, $3)
-		 ON CONFLICT (appointment_id) DO UPDATE SET hash = EXCLUDED.hash, text = EXCLUDED.text, created_at = now()`,
-		appointmentID, hash, text)
+		`INSERT INTO recommendation_texts (appointment_id, hash, text, doc) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (appointment_id) DO UPDATE
+		 SET hash = EXCLUDED.hash, text = EXCLUDED.text, doc = EXCLUDED.doc, created_at = now()`,
+		appointmentID, l.Hash, l.Text, l.Doc)
 	return mapErr(err)
+}
+
+func (s *DB) laidOut(ctx context.Context, query, appointmentID string) (LaidOut, error) {
+	var l LaidOut
+	err := s.pool.QueryRow(ctx, query, appointmentID).Scan(&l.Hash, &l.Text, &l.Doc)
+	return l, mapErr(err)
 }

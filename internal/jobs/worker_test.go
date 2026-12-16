@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -526,12 +527,12 @@ type fakeLayouter struct {
 	calls atomic.Int32
 }
 
-func (f *fakeLayouter) Layout(_ context.Context, template, cardText, _ string) (string, error) {
+func (f *fakeLayouter) Layout(_ context.Context, r card.LayoutRequest) (*card.Doc, error) {
 	f.calls.Add(1)
 	if f.err != nil {
-		return "", f.err
+		return nil, f.err
 	}
-	return template + "|" + cardText, nil
+	return &card.Doc{Blocks: []card.Block{{Head: r.Template + "|", Value: r.Card.Text, Sources: []int{0}}}}, nil
 }
 
 func TestCardIsLaidOutByTheClinicTemplate(t *testing.T) {
@@ -553,10 +554,15 @@ func TestCardIsLaidOutByTheClinicTemplate(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		hash, text, err := e.db.TemplateText(context.Background(), id)
+		kept, err := e.db.TemplateText(context.Background(), id)
 		if err == nil {
-			if text != "ШАБЛОН|ok" || hash != card.LayoutHash("ШАБЛОН", "ok", card.TranscriptText(done.Transcript, done.Roles)) {
-				t.Fatalf("kept: %q %q", hash, text)
+			// The API asks with what is stored: the hash must be the same one.
+			lines, roles := card.TranscriptPhrases(done.Transcript, done.Roles)
+			var c card.Card
+			_ = json.Unmarshal(done.Card, &c)
+			r := card.LayoutRequest{Kind: card.KindCard, Template: "ШАБЛОН", Card: &c, Lines: lines, Roles: roles}
+			if kept.Text != "ШАБЛОН|ok" || kept.Hash != r.Hash() || !strings.Contains(string(kept.Doc), `"sources"`) {
+				t.Fatalf("kept: %+v", kept)
 			}
 			return
 		}

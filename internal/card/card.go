@@ -31,11 +31,17 @@ type Card struct {
 	// doctor's own wording and field edits leave it alone.
 	Text       string `json:"text"`
 	TextEdited bool   `json:"text_edited,omitempty"`
+	// TextDoc is the edited text block by block, as the clinic's template has
+	// it, with the phrases behind each block. nil for a text typed as a whole
+	// (an older app) and while the text is not edited.
+	TextDoc *Doc `json:"text_doc,omitempty"`
 	// RecommendationsText is the doctor's own wording of the recommendations
 	// for the owner, kept only once they edited it (RecommendationsEdited);
 	// otherwise the recommendations are laid out from the fields.
 	RecommendationsText   string `json:"recommendations_text,omitempty"`
 	RecommendationsEdited bool   `json:"recommendations_edited,omitempty"`
+	// RecommendationsDoc is the same for the recommendations.
+	RecommendationsDoc *Doc `json:"recommendations_doc,omitempty"`
 }
 
 type SectionValue struct {
@@ -591,7 +597,11 @@ func stems(text string) map[string]bool {
 	out := map[string]bool{}
 	for _, word := range notWord.Split(strings.ToLower(strings.ReplaceAll(text, "ё", "е")), -1) {
 		if r := []rune(word); len(r) >= 5 {
-			out[string(r[:5])] = true
+			n := 5
+			if strings.HasPrefix(word, "ультра") {
+				n = min(len(r), 8) // "ультразвук" is not "ультрафиолет"
+			}
+			out[string(r[:n])] = true
 		}
 	}
 	return out

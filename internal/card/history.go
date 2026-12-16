@@ -52,6 +52,8 @@ func HistoryFromCard(c *Card, id string, at time.Time) HistoryItem {
 	if c == nil {
 		return it
 	}
+	it.Note = Shorten(c.editedNotes(), maxHistoryNote)
+	c = c.Effective()
 	for _, s := range c.Sections {
 		for _, f := range s.Fields {
 			switch {

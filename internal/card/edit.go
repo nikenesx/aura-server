@@ -28,6 +28,10 @@ type Edit struct {
 	// recommendations sends neither: then the stored ones stay (nil).
 	RecommendationsText   string `json:"recommendations_text"`
 	RecommendationsEdited *bool  `json:"recommendations_edited"`
+	// The edited texts block by block. An app older than the blocks sends none:
+	// the stored ones stay while the text itself is the same.
+	TextDoc            *Doc `json:"text_doc"`
+	RecommendationsDoc *Doc `json:"recommendations_doc"`
 }
 
 type EditField struct {
@@ -93,16 +97,32 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 	}
 	if edit.TextEdited && strings.TrimSpace(edit.Text) != "" {
 		out.Text, out.TextEdited = strings.TrimRight(edit.Text, " \t\r\n"), true
+		out.TextDoc = editedDoc(edit.TextDoc, base.TextDoc, out.Text == base.Text, phrases)
 	} else {
 		out.Text = render(out)
 	}
 	switch {
 	case edit.RecommendationsEdited == nil:
 		out.RecommendationsText, out.RecommendationsEdited = base.RecommendationsText, base.RecommendationsEdited
+		out.RecommendationsDoc = base.RecommendationsDoc
 	case *edit.RecommendationsEdited && strings.TrimSpace(edit.RecommendationsText) != "":
 		out.RecommendationsText, out.RecommendationsEdited = strings.TrimRight(edit.RecommendationsText, " \t\r\n"), true
+		out.RecommendationsDoc = editedDoc(edit.RecommendationsDoc, base.RecommendationsDoc,
+			out.RecommendationsText == base.RecommendationsText, phrases)
 	}
 	return out, true
+}
+
+// editedDoc is the blocks to keep with an edited text: the ones sent, else the
+// stored ones while the text has not changed.
+func editedDoc(sent, stored *Doc, same bool, phrases int) *Doc {
+	if d := sent.clean(phrases); d != nil {
+		return d
+	}
+	if same {
+		return stored
+	}
+	return nil
 }
 
 // Decode reads a stored card back. FieldValue has its own JSON shape, so it
@@ -146,12 +166,12 @@ func Decode(raw []byte) (*Card, error) {
 		c.Sections = append(c.Sections, sv)
 	}
 	if head.TextEdited {
-		c.Text, c.TextEdited = head.Text, true
+		c.Text, c.TextEdited, c.TextDoc = head.Text, true, body.TextDoc
 	} else {
 		c.Text = render(c)
 	}
 	if head.RecsEdited {
-		c.RecommendationsText, c.RecommendationsEdited = head.RecsText, true
+		c.RecommendationsText, c.RecommendationsEdited, c.RecommendationsDoc = head.RecsText, true, body.RecommendationsDoc
 	}
 	return c, nil
 }

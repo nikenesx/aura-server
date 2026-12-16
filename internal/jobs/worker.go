@@ -111,14 +111,14 @@ type Patients interface {
 // template right away, so copying it later is instant.
 type Templates interface {
 	ClinicSettings(ctx context.Context, clinicID string) (store.ClinicSettings, error)
-	SaveTemplateText(ctx context.Context, appointmentID, hash, text string) error
-	SaveRecommendationsText(ctx context.Context, appointmentID, hash, text string) error
+	SaveTemplateText(ctx context.Context, appointmentID string, l store.LaidOut) error
+	SaveRecommendationsText(ctx context.Context, appointmentID string, l store.LaidOut) error
 	CardTemplateFor(ctx context.Context, clinicID string, id *string) (store.CardTemplate, error)
 }
 
-// Layouter lays a card's text out by a template.
+// Layouter lays a card out by a template, block by block.
 type Layouter interface {
-	Layout(ctx context.Context, template, cardText, transcript string) (string, error)
+	Layout(ctx context.Context, r card.LayoutRequest) (*card.Doc, error)
 }
 
 // layoutTimeout bounds laying a card out after it is made: the card itself is
@@ -581,14 +581,14 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
-	w.layOut(ctx, a, c, card.TranscriptLines(lines, roles))
+	w.layOut(ctx, a, c, lines, roles)
 	return nil
 }
 
 // layOut prepares the card by the clinic's template and the recommendations by
 // the clinic's recommendations template, the two at once. A failure only costs
 // the head start: the desktop asks again when the doctor opens the appointment.
-func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, transcript string) {
+func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, lines []card.Line, roles map[string]string) {
 	if w.templates == nil || w.layouter == nil || c == nil {
 		return
 	}
@@ -607,26 +607,31 @@ func (w *Worker) layOut(ctx context.Context, a store.Appointment, c *card.Card, 
 	ctx, cancel := context.WithTimeout(ctx, layoutTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
-	one := func(kind, template, input string, save func(ctx context.Context, appointmentID, hash, text string) error) {
+	one := func(kind, template string, save func(ctx context.Context, appointmentID string, l store.LaidOut) error) {
 		defer wg.Done()
-		if template == "" || input == "" {
+		if template == "" {
 			return
 		}
 		started := time.Now()
-		text, err := w.layouter.Layout(ctx, template, input, transcript)
+		req := card.LayoutRequest{Kind: kind, Template: template, Card: c, Lines: lines, Roles: roles}
+		d, err := w.layouter.Layout(ctx, req)
 		if err != nil {
 			slog.Warn("lay out by template", "kind", kind, "id", a.ID, "error", err)
 			return
 		}
-		if err := save(ctx, a.ID, card.LayoutHash(template, input, transcript), text); err != nil {
+		raw, err := json.Marshal(d)
+		if err == nil {
+			err = save(ctx, a.ID, store.LaidOut{Hash: req.Hash(), Text: d.Text(), Doc: raw})
+		}
+		if err != nil {
 			slog.Warn("keep laid-out text", "kind", kind, "id", a.ID, "error", err)
 			return
 		}
 		slog.Info("template done", "kind", kind, "id", a.ID, "seconds", time.Since(started).Seconds())
 	}
 	wg.Add(2)
-	go one("template", cardTemplate, c.Text, w.templates.SaveTemplateText)
-	go one("recommendations", cs.RecommendationsTemplate, card.Render(c), w.templates.SaveRecommendationsText)
+	go one(card.KindCard, cardTemplate, w.templates.SaveTemplateText)
+	go one(card.KindRecommendations, cs.RecommendationsTemplate, w.templates.SaveRecommendationsText)
 	wg.Wait()
 }
 
@@ -751,6 +756,7 @@ func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
 		slog.Error("review: stored card is unreadable", "id", a.ID, "error", err)
 		return w.reviews.FailReview(ctx, r.ID, "карта приёма не читается")
 	}
+	c = c.Effective()
 
 	in := review.Input{Card: c, Patient: patientSnapshot(a)}
 	var transcript Result

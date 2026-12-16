@@ -43,7 +43,11 @@ func TestEval(t *testing.T) {
 		Name       string `json:"name"`
 		Transcript string `json:"transcript"`
 		Template   string `json:"template"`
-		Checks     []struct {
+		// Recommendations is the recommendations template, checked as "recs".
+		Recommendations string `json:"recommendations"`
+		// Card, when set, is a card made before: only the layout is run.
+		Card   string `json:"card"`
+		Checks []struct {
 			In     string `json:"in"`
 			Re     string `json:"re"`
 			Absent bool   `json:"absent"`
@@ -65,29 +69,38 @@ func TestEval(t *testing.T) {
 			ctx := context.Background()
 			lines := readLines(t, filepath.Join(dir, c.Transcript))
 			started := time.Now()
-			roles, err := g.Roles(ctx, lines)
-			if err != nil {
-				t.Fatal(err)
-			}
-			made, err := g.Make(ctx, lines, roles, nil, nil)
-			if err != nil {
-				t.Fatal(err)
+			made := readCard(t, dir, c.Card)
+			if made == nil {
+				roles, err := g.Roles(ctx, lines)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if made, err = g.Make(ctx, lines, roles, nil, nil); err != nil {
+					t.Fatal(err)
+				}
 			}
 			cardSeconds := time.Since(started).Seconds()
 			texts := map[string]string{"card": made.Text}
-			layoutSeconds := 0.0
-			if c.Template != "" {
-				tpl, err := os.ReadFile(filepath.Join(dir, c.Template))
+			started = time.Now()
+			for kind, name := range map[string]string{KindCard: c.Template, KindRecommendations: c.Recommendations} {
+				if name == "" {
+					continue
+				}
+				tpl, err := os.ReadFile(filepath.Join(dir, name))
 				if err != nil {
 					t.Fatal(err)
 				}
-				started = time.Now()
-				texts["layout"], err = g.Layout(ctx, string(tpl), made.Text, TranscriptLines(lines, made.Roles))
+				d, err := g.Layout(ctx, LayoutRequest{Kind: kind, Template: string(tpl), Card: made, Lines: lines, Roles: made.Roles})
 				if err != nil {
 					t.Fatal(err)
 				}
-				layoutSeconds = time.Since(started).Seconds()
+				in := map[string]string{KindCard: "layout", KindRecommendations: "recs"}[kind]
+				texts[in] = d.Text()
+				texts[in+".blocks"] = showBlocks(d, lines)
+				raw, _ := json.MarshalIndent(d, "", " ")
+				texts[in+".doc"] = string(raw)
 			}
+			layoutSeconds := time.Since(started).Seconds()
 			for in, text := range texts {
 				_ = os.WriteFile(filepath.Join(out, c.Name+"."+in+".txt"), []byte(text+"\n"), 0o644)
 			}
@@ -113,6 +126,44 @@ func TestEval(t *testing.T) {
 		})
 	}
 	t.Logf("checks passed: %d of %d; texts in %s", passed, total, out)
+}
+
+// showBlocks writes the filled blocks with the phrases each one points at, for
+// reading by eye.
+func showBlocks(d *Doc, lines []Line) string {
+	var b strings.Builder
+	say := func(sources []int) {
+		for _, i := range sources {
+			fmt.Fprintf(&b, "      [%d] %s\n", i, clipRunes(lines[i].Text, 160))
+		}
+	}
+	for _, bl := range d.Blocks {
+		if bl.Value != "" {
+			fmt.Fprintf(&b, "%s => %s\n", lastLine(bl.Head), bl.Value)
+			say(bl.Sources)
+		}
+	}
+	for _, it := range d.Rest {
+		fmt.Fprintf(&b, "REST %s\n", it.Text)
+		say(it.Sources)
+	}
+	return b.String()
+}
+
+func readCard(t *testing.T, dir, name string) *Card {
+	t.Helper()
+	if name == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func readLines(t *testing.T, path string) []Line {
