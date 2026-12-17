@@ -65,7 +65,7 @@ func ApplyEdit(base *Card, edit Edit, phrases int) (*Card, bool) {
 		}
 	}
 
-	out := &Card{Template: base.Template, Roles: base.Roles}
+	out := &Card{Template: base.Template, Roles: base.Roles, Doubts: base.Doubts}
 	for _, section := range t.Sections {
 		sv := SectionValue{Title: section.Title}
 		for _, f := range section.Fields {
@@ -135,6 +135,7 @@ func Decode(raw []byte) (*Card, error) {
 		TextEdited bool              `json:"text_edited"`
 		RecsText   string            `json:"recommendations_text"`
 		RecsEdited bool              `json:"recommendations_edited"`
+		Doubts     []Item            `json:"doubts"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return nil, err
@@ -153,7 +154,7 @@ func Decode(raw []byte) (*Card, error) {
 			byKey[f.Key] = f
 		}
 	}
-	c := &Card{Template: head.Template, Roles: head.Roles}
+	c := &Card{Template: head.Template, Roles: head.Roles, Doubts: head.Doubts}
 	for _, section := range t.Sections {
 		sv := SectionValue{Title: section.Title}
 		for _, f := range section.Fields {

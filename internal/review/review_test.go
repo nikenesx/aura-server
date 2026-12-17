@@ -220,3 +220,12 @@ func TestCardHash(t *testing.T) {
 		t.Error("the hash does not tell cards apart")
 	}
 }
+
+func TestDoubtsAreShownForChecking(t *testing.T) {
+	c := testCard(map[string]string{"pet_name": "Мурка"})
+	c.Doubts = []card.Item{{Text: "Рекомендации: гель 3 раза в день", Sources: []int{2}}}
+	it := find(Rules(c), "Проверьте: в карту не внесено")
+	if it == nil || !strings.Contains(it.Detail, "гель 3 раза в день") || len(it.Sources) != 1 {
+		t.Fatalf("item %+v", it)
+	}
+}

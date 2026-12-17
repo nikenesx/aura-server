@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nikenesx/aura-server/internal/llm"
 )
@@ -44,7 +45,11 @@ func (r LayoutRequest) Hash() string {
 	if len(roles) == 0 {
 		roles = nil
 	}
-	raw, _ := json.Marshal([]any{LayoutPromptVersion, r.Kind, r.Template, sections, lines, roles})
+	parts := []any{LayoutPromptVersion, r.Kind, r.Template, sections, lines, roles}
+	if r.Kind == KindCard && r.Card != nil && len(r.Card.Doubts) > 0 {
+		parts = append(parts, r.Card.Doubts) // only then: the texts stored before doubts stay good
+	}
+	raw, _ := json.Marshal(parts)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
@@ -86,7 +91,12 @@ func (g *Generator) Layout(ctx context.Context, r LayoutRequest) (*Doc, error) {
 	if r.Kind == KindRecommendations {
 		return g.layoutRecommendations(ctx, slots, tail, facts)
 	}
-	return g.layoutCard(ctx, slots, tail, facts, r.Lines, r.Roles)
+	d, err := g.layoutCard(ctx, slots, tail, facts, r.Lines, r.Roles)
+	if err != nil {
+		return nil, err
+	}
+	d.addDoubts(r.Card)
+	return d, nil
 }
 
 // slotMaxTokens leaves room for an answer in every slot of a batch.
@@ -380,6 +390,10 @@ func (g *Generator) fillBatch(ctx context.Context, slots []slot, rules []*slotRu
 		{Role: "user", Content: in.prompt + "\n\nПОЛЯ ШАБЛОНА:\n" + q.String()},
 	}
 	sampling := llm.Sampling{Temperature: 0, TopP: 1, TopK: 1, MaxTokens: slotMaxTokens}
+	started := time.Now()
+	defer func() {
+		slog.Debug("layout request", "fields", n, "took", time.Since(started).Round(100*time.Millisecond))
+	}()
 	ask := func(s llm.Sampling) (json.RawMessage, error) {
 		return g.call(ctx, func() (json.RawMessage, error) {
 			return g.model.JSONStream(ctx, messages, "card_slots", schema, s, nil)

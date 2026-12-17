@@ -142,6 +142,26 @@ func (h *History) RecentWeight(at time.Time, maxAge time.Duration) string {
 	return ""
 }
 
+// before is the history without this very visit: the clinic's record of the day
+// is being written while the appointment is recorded, and a model that sees it
+// copies it into the card as if it had been said. An appointment in Aura on the
+// same day is a real earlier one and stays.
+func (h *History) before(at time.Time) *History {
+	if h.Empty() || at.IsZero() {
+		return h
+	}
+	out := &History{Partial: h.Partial}
+	for _, it := range h.Items {
+		y, m, d := it.At.Date()
+		ty, tm, td := at.In(it.At.Location()).Date()
+		if it.Source == HistoryVetManager && (y == ty && m == tm && d == td || it.At.After(at)) {
+			continue
+		}
+		out.Items = append(out.Items, it)
+	}
+	return out
+}
+
 // historyPrompt gives the model the earlier appointments as background for
 // the card. They are a reference for what the doctor and the owner leave
 // unsaid ("the same course as last time"), never a source of the card's

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -46,7 +47,10 @@ func TestEval(t *testing.T) {
 		// Recommendations is the recommendations template, checked as "recs".
 		Recommendations string `json:"recommendations"`
 		// Card, when set, is a card made before: only the layout is run.
-		Card   string `json:"card"`
+		Card string `json:"card"`
+		// Meta, when set, is what the appointment knew beside the recording:
+		// {"patient": {…, "history": {…}}, "created": …}.
+		Meta   string `json:"meta"`
 		Checks []struct {
 			In     string `json:"in"`
 			Re     string `json:"re"`
@@ -60,6 +64,9 @@ func TestEval(t *testing.T) {
 	out := filepath.Join(dir, "out", envOr("AURA_EVAL_LABEL", "run"))
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv("AURA_EVAL_DEBUG") != "" {
+		slog.SetLogLoggerLevel(slog.LevelDebug) // every fact and why it was kept or not
 	}
 	g := NewGenerator(llm.NewClient(url, envOr("AURA_LLM_MODEL", "t-lite"), 10*time.Minute), VetAppointment)
 
@@ -75,12 +82,13 @@ func TestEval(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if made, err = g.Make(ctx, lines, roles, nil, nil); err != nil {
+				if made, err = g.Make(ctx, lines, roles, readPatient(t, dir, c.Meta), nil); err != nil {
 					t.Fatal(err)
 				}
 			}
 			cardSeconds := time.Since(started).Seconds()
 			texts := map[string]string{"card": made.Text}
+			rest := ""
 			started = time.Now()
 			for kind, name := range map[string]string{KindCard: c.Template, KindRecommendations: c.Recommendations} {
 				if name == "" {
@@ -96,11 +104,16 @@ func TestEval(t *testing.T) {
 				}
 				in := map[string]string{KindCard: "layout", KindRecommendations: "recs"}[kind]
 				texts[in] = d.Text()
+				for _, it := range d.Rest {
+					rest += it.Text + "\n"
+				}
 				texts[in+".blocks"] = showBlocks(d, lines)
 				raw, _ := json.MarshalIndent(d, "", " ")
 				texts[in+".doc"] = string(raw)
 			}
 			layoutSeconds := time.Since(started).Seconds()
+			// What the doctor sees: both laid-out texts with what is listed under them.
+			texts["final"] = texts["layout"] + "\n" + rest + "\n" + texts["recs"]
 			for in, text := range texts {
 				_ = os.WriteFile(filepath.Join(out, c.Name+"."+in+".txt"), []byte(text+"\n"), 0o644)
 			}
@@ -148,6 +161,34 @@ func showBlocks(d *Doc, lines []Line) string {
 		say(it.Sources)
 	}
 	return b.String()
+}
+
+func readPatient(t *testing.T, dir, name string) *Patient {
+	t.Helper()
+	if name == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		Created time.Time       `json:"created"`
+		Patient json.RawMessage `json:"patient"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	var p *Patient
+	if err := json.Unmarshal(meta.Patient, &p); err != nil || p == nil {
+		return nil
+	}
+	var h struct {
+		History *History `json:"history"`
+	}
+	_ = json.Unmarshal(meta.Patient, &h)
+	p.At, p.History = meta.Created, h.History
+	return p
 }
 
 func readCard(t *testing.T, dir, name string) *Card {

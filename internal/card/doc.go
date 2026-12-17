@@ -151,7 +151,21 @@ func OwnDoc(c *Card, kind string) *Doc {
 			d.Blocks = append(d.Blocks, b)
 		}
 	}
+	if kind == KindCard {
+		d.addDoubts(c)
+	}
 	return d
+}
+
+// addDoubts puts what the recording does not bear out beside the text, for the
+// doctor to check; it never gets into the text by itself.
+func (d *Doc) addDoubts(c *Card) {
+	if c == nil {
+		return
+	}
+	for _, it := range c.Doubts {
+		d.Rest = append(d.Rest, Item{Text: "Проверьте: " + it.Text, Sources: it.Sources})
+	}
 }
 
 // itemsValue writes a list as numbered lines, with all its sources.

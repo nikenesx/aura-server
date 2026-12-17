@@ -42,6 +42,9 @@ type Card struct {
 	RecommendationsEdited bool   `json:"recommendations_edited,omitempty"`
 	// RecommendationsDoc is the same for the recommendations.
 	RecommendationsDoc *Doc `json:"recommendations_doc,omitempty"`
+	// Doubts are what the appointment may have said but the recording does not
+	// confirm: shown to the doctor to check, never as part of the card.
+	Doubts []Item `json:"doubts,omitempty"`
 }
 
 type SectionValue struct {
@@ -177,6 +180,40 @@ func (g *Generator) Make(ctx context.Context, lines []Line, roles map[string]str
 		ApplyPatient(c, patient)
 		return c, nil
 	}
+	if len(lines) > wholeMax {
+		c, err := g.inParts(ctx, lines, roles, patient, onProgress)
+		if err == nil || ctx.Err() != nil || errors.Is(err, llm.ErrUnavailable) {
+			return c, err
+		}
+		slog.Warn("card could not be made in parts, making it whole", "phrases", len(lines), "error", err)
+	}
+	return g.whole(ctx, lines, roles, patient, onProgress)
+}
+
+// wholeMax is the longest appointment, in phrases, that is read in one piece:
+// a short dictation has nothing to split.
+const wholeMax = 5
+
+// inParts makes the card part by part, see parts.go.
+func (g *Generator) inParts(ctx context.Context, lines []Line, roles map[string]string, patient *Patient, onProgress func(float64)) (*Card, error) {
+	var progress func(float64)
+	if onProgress != nil {
+		progress = func(f float64) { onProgress(0.8 * f) }
+	}
+	facts, marks, err := g.gather(ctx, lines, roles, patient, progress)
+	if err != nil {
+		return nil, err
+	}
+	c, err := g.assemble(ctx, facts, marks, lines, roles)
+	if err != nil {
+		return nil, err
+	}
+	ApplyPatient(c, patient)
+	return c, nil
+}
+
+// whole makes the card with one request over the whole transcript.
+func (g *Generator) whole(ctx context.Context, lines []Line, roles map[string]string, patient *Patient, onProgress func(float64)) (*Card, error) {
 	messages := []llm.Message{
 		{Role: "system", Content: systemPrompt(g.template)},
 		{Role: "user", Content: transcriptPrompt(lines, roles, patient)},
@@ -341,7 +378,7 @@ func transcriptPrompt(lines []Line, roles map[string]string, patient *Patient) s
 	var b strings.Builder
 	b.WriteString(patientPrompt(patient))
 	if patient != nil {
-		b.WriteString(historyPrompt(patient.History))
+		b.WriteString(historyPrompt(patient.History.before(patient.At)))
 	}
 	if len(roles) > 0 {
 		b.WriteString("Роли говорящих уже определены:")
@@ -596,12 +633,32 @@ var notWord = regexp.MustCompile(`[^\p{L}\p{Nd}]+`)
 func stems(text string) map[string]bool {
 	out := map[string]bool{}
 	for _, word := range notWord.Split(strings.ToLower(strings.ReplaceAll(text, "ё", "е")), -1) {
-		if r := []rune(word); len(r) >= 5 {
-			n := 5
-			if strings.HasPrefix(word, "ультра") {
-				n = min(len(r), 8) // "ультразвук" is not "ультрафиолет"
-			}
-			out[string(r[:n])] = true
+		if k := stem([]rune(word)); k != "" {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func stem(r []rune) string {
+	switch {
+	case len(r) < 5:
+		return ""
+	case len(r) == 5:
+		return string(r[:4]) // the fifth letter is the ending: "почка", "почке"
+	case strings.HasPrefix(string(r), "ультра"):
+		return string(r[:min(len(r), 8)]) // "ультразвук" is not "ультрафиолет"
+	}
+	return string(r[:5])
+}
+
+// heardStems are the stems of what was said, for looking words up in: a longer
+// form of a five-letter word ("почками") answers for it too.
+func heardStems(text string) map[string]bool {
+	out := stems(text)
+	for _, w := range words(text) {
+		if len(w) > 5 && len(w) <= 8 {
+			out[string(w[:4])] = true
 		}
 	}
 	return out

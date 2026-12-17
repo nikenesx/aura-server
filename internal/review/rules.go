@@ -81,6 +81,17 @@ func RulesWithHistory(c *card.Card, h *card.History, at time.Time) []Item {
 		}
 	}
 
+	// What the card's check did not find in the recording: not written down, and
+	// not thrown away in silence either.
+	for _, d := range c.Doubts {
+		items = append(items, Item{
+			Category: CategoryInconsistency, Severity: SeverityWarning, Origin: OriginRule, CardField: doubtField(c, d.Text),
+			Title:   "Проверьте: в карту не внесено",
+			Detail:  "«" + shorten(d.Text, 160) + "»: по записи не удалось подтвердить, что это сказано о пациенте. Если верно, допишите.",
+			Sources: d.Sources,
+		})
+	}
+
 	// A prescription with a dose should also say how often and for how long.
 	for _, rec := range listItems(c, "recommendations") {
 		if !hasDose(rec.Text) {
@@ -104,6 +115,18 @@ func RulesWithHistory(c *card.Card, h *card.History, at time.Time) []Item {
 		})
 	}
 	return items
+}
+
+// doubtField is the field a doubt is about: its text starts with the field's title.
+func doubtField(c *card.Card, text string) string {
+	for _, s := range c.Sections {
+		for _, f := range s.Fields {
+			if strings.HasPrefix(text, f.Title+":") {
+				return f.Key
+			}
+		}
+	}
+	return "recommendations"
 }
 
 // field finds a card field by key.
