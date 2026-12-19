@@ -894,6 +894,20 @@ func (e *evidence) saidWhole(text string, sources []int) ([]int, bool) {
 	return slices.Clone(sources), 4*unheard <= len(ws)
 }
 
+// allHeard reports that every word of text, but the short ones, was said
+// somewhere in the appointment, allowing for a recognition slip.
+func (e *evidence) allHeard(text string) bool {
+	for _, w := range words(text) {
+		if len(w) < 6 || e.all[stem(w)] {
+			continue
+		}
+		if s := string(w); !e.heard[s] && !e.nearWord(s) {
+			return false
+		}
+	}
+	return true
+}
+
 // backedLoosely reports a text another reading has confirmed against its
 // phrases ("увеличить потребление воды" for "надо заставлять пить больше"): the
 // model's own words may be in it, but not its own drugs and doses, and half of

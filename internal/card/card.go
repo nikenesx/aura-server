@@ -204,7 +204,11 @@ func (g *Generator) inParts(ctx context.Context, lines []Line, roles map[string]
 	if err != nil {
 		return nil, err
 	}
-	c, err := g.assemble(ctx, facts, marks, lines, roles)
+	species := ""
+	if patient != nil {
+		species = patient.Species
+	}
+	c, err := g.assemble(ctx, facts, marks, lines, roles, species)
 	if err != nil {
 		return nil, err
 	}

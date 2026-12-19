@@ -270,3 +270,35 @@ func TestSameFact(t *testing.T) {
 		}
 	}
 }
+
+func TestAnotherKindOfAnimalIsLeftOut(t *testing.T) {
+	if got := otherKind("выписать кота после светлой мочи", "dog"); got != "cat" {
+		t.Errorf("otherKind = %q", got)
+	}
+	for _, text := range []string{"живёт с котёнком", "который ест", "котором часу"} {
+		if got := otherKind(text, "cat"); got != "" {
+			t.Errorf("otherKind(%q) = %q", text, got)
+		}
+	}
+	if otherKind("выписать кота", "") != "" {
+		t.Error("unknown species leaves everything")
+	}
+	if patientKind("Собаки", nil) != "dog" || patientKind("", []found{{Field: "species", Text: "кошка"}}) != "cat" {
+		t.Error("patientKind")
+	}
+	for in, want := range map[string]string{"мужской": "М", "Ж": "Ж", "кота": "", "собаки": "", "самка": "Ж"} {
+		if got := sexOf(in); got != want {
+			t.Errorf("sexOf(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestUnsaidDiseaseNameIsNotACorrection(t *testing.T) {
+	ev := newEvidence([]Line{{Text: "Капли от блох, фипроник для кошек, и калицивироз исключим."}})
+	if ev.allHeard("вирус кошачьего перитонита") {
+		t.Error("перитонит was never said")
+	}
+	if !ev.allHeard("калицивироз") {
+		t.Error("калицивироз was said")
+	}
+}

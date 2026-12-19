@@ -24,7 +24,7 @@ const maxPrescriptions = 40
 // assemble puts the facts of all parts into a card. Facts are checked against
 // the phrases they cite, repeats are dropped, and prescriptions told in several
 // places become one item each.
-func (g *Generator) assemble(ctx context.Context, facts []found, marks map[int]string, lines []Line, roles map[string]string) (*Card, error) {
+func (g *Generator) assemble(ctx context.Context, facts []found, marks map[int]string, lines []Line, roles map[string]string, patientSpecies string) (*Card, error) {
 	c := g.fill(nil, lines)
 	for s := range c.Roles {
 		if r := roles[s]; r == RoleDoctor || r == RoleOwner {
@@ -49,12 +49,22 @@ func (g *Generator) assemble(ctx context.Context, facts []found, marks map[int]s
 	if err != nil {
 		return nil, err
 	}
+	kind := patientKind(patientSpecies, facts)
 	for i, f := range facts {
 		slog.Debug("card fact", "field", f.Field, "about", f.About, "confirmed", confirmed[i], "verdict", judge(f, marks, confirmed[i]), "text", f.Text, "sources", f.Sources)
 		if emptyFactRe.MatchString(f.Text) && f.Field != "anamnesis" && f.Field != "complaints" {
 			continue
 		}
 		v := judge(f, marks, confirmed[i])
+		if other := otherKind(f.Text, kind); other != "" && !slices.Contains(headerFields, f.Field) {
+			slog.Debug("left out a fact about another kind of animal", "field", f.Field, "kind", other, "text", f.Text)
+			continue
+		}
+		if f.Field == "sex" {
+			if f.Text = sexOf(f.Text); f.Text == "" {
+				continue
+			}
+		}
 		if v == dropFact {
 			slog.Debug("left out a fact not about the patient", "field", f.Field, "text", f.Text)
 			continue
@@ -79,6 +89,13 @@ func (g *Generator) assemble(ctx context.Context, facts []found, marks map[int]s
 			text, sources = ev.checkMeasure(text, sources, weightRe)
 		case f.Field == "temperature":
 			text, sources = ev.checkMeasure(text, sources, tempRe)
+		case f.Field == "diagnosis" || f.Field == "differential_diagnosis":
+			// A disease is its name: one the recording does not have is not
+			// "corrected", it is made up ("фипроник" is no "перитонит").
+			text, sources = ev.checkFact(dropUnknown(text), sources)
+			if text != "" && !ev.allHeard(text) {
+				text = ""
+			}
 		default:
 			text, sources = ev.checkFact(dropUnknown(text), sources)
 		}
@@ -567,4 +584,75 @@ func (g *Generator) pickWeight(ctx context.Context, items []Item, lines []Line, 
 		return nil, err
 	}
 	return items[got.Weight-1 : got.Weight], nil
+}
+
+// kinds are the animals a doctor sees, by the words for them. A fact that names
+// another kind than the patient's is about someone else: the owner's other pet,
+// the patient before, a cat in the corridor.
+var kinds = map[string][]string{
+	"cat": {"кот", "кота", "коту", "котом", "коты", "котов", "котам", "кошка", "кошки", "кошку", "кошкой", "кошке", "кошек", "кошкам",
+		"котенок", "котенка", "котенку", "котенком", "котята", "котят", "котятам", "кошачий", "кошачья", "кошачьего", "кошачьей", "кошачьи"},
+	"dog": {"собака", "собаки", "собаку", "собакой", "собаке", "собак", "собакам", "пес", "пса", "псу", "псом", "щенок", "щенка", "щенку",
+		"щенком", "щенки", "щенков", "собачий", "собачья", "собачьего", "собачьей", "собачьи"},
+	"rat":    {"крыса", "крысы", "крысу", "крысой", "крысе", "крыс", "крысам", "крысенок", "крысиный"},
+	"rabbit": {"кролик", "кролика", "кролику", "кроликом", "кролики", "кроликов", "крольчиха"},
+}
+
+// kindOf is the kind text names, "" when none or several.
+func kindOf(text string) string {
+	found := ""
+	for _, w := range words(strings.ReplaceAll(strings.ToLower(text), "ё", "е")) {
+		for k, forms := range kinds {
+			if slices.Contains(forms, string(w)) {
+				if found != "" && found != k {
+					return ""
+				}
+				found = k
+			}
+		}
+	}
+	return found
+}
+
+// patientKind is the patient's kind: from the clinic's record, else from what
+// the appointment said it is.
+func patientKind(species string, facts []found) string {
+	if k := kindOf(species); k != "" {
+		return k
+	}
+	for _, f := range facts {
+		if f.Field == "species" {
+			if k := kindOf(f.Text); k != "" {
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+// otherKind is the kind of animal text names when it is not the patient's.
+func otherKind(text, patient string) string {
+	if patient == "" {
+		return ""
+	}
+	for _, w := range words(strings.ReplaceAll(strings.ToLower(text), "ё", "е")) {
+		for k, forms := range kinds {
+			if k != patient && slices.Contains(forms, string(w)) {
+				return k
+			}
+		}
+	}
+	return ""
+}
+
+// sexOf is a sex the model wrote, in the card's letters; "" for anything else
+// ("кота", "собаки").
+func sexOf(text string) string {
+	switch t := strings.ToLower(strings.Trim(strings.TrimSpace(text), ".")); {
+	case t == "м" || strings.HasPrefix(t, "муж") || strings.HasPrefix(t, "самец") || t == "мальчик" || strings.HasPrefix(t, "кобел"):
+		return "М"
+	case t == "ж" || strings.HasPrefix(t, "жен") || strings.HasPrefix(t, "самка") || t == "девочка" || strings.HasPrefix(t, "сук"):
+		return "Ж"
+	}
+	return ""
 }
