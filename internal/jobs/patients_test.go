@@ -33,9 +33,10 @@ func (f *fakePatients) Adopt(_ context.Context, a store.Appointment, cardJSON js
 	return store.Patient{}, nil
 }
 
+// oneVisit is a visit three weeks ago: its weight still counts as known.
 func oneVisit() *card.History {
 	return &card.History{Items: []card.HistoryItem{{
-		Source: card.HistoryAura, At: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC), Diagnosis: "гастрит", Weight: "4,2 кг",
+		Source: card.HistoryAura, At: time.Now().UTC().AddDate(0, 0, -21).Truncate(24 * time.Hour), Diagnosis: "гастрит", Weight: "4,2 кг",
 	}}}
 }
 

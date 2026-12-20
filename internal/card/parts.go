@@ -44,8 +44,10 @@ const (
 	// partMaxTokens is above any sound reply of a part: a longer one is a loop,
 	// and the sooner it is cut and asked again, the sooner the card is ready.
 	partMaxTokens = 1600
-	// partParallel is how many requests of one card run at once.
-	partParallel = 10
+	// partParallel is how many requests of one card run at once: no more than
+	// laying a card out asks (slotParallel), so a card never puts more load on the
+	// model server than the appointments of a usual day.
+	partParallel = slotParallel
 
 	markWindow = 70
 	markLead   = 25
