@@ -69,12 +69,19 @@ func TestEval(t *testing.T) {
 		slog.SetLogLoggerLevel(slog.LevelDebug) // every fact and why it was kept or not
 	}
 	g := NewGenerator(llm.NewClient(url, envOr("AURA_LLM_MODEL", "t-lite"), 10*time.Minute), VetAppointment)
+	var drugs *Drugs // AURA_EVAL_DRUGS: the clinic's drug list, as the worker uses it
+	if list := os.Getenv("AURA_EVAL_DRUGS"); list != "" {
+		var err error
+		if drugs, err = LoadDrugs(list); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	passed, total := 0, 0
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
 			ctx := context.Background()
-			lines := readLines(t, filepath.Join(dir, c.Transcript))
+			lines, fixes := drugs.Correct(readLines(t, filepath.Join(dir, c.Transcript)))
 			started := time.Now()
 			made := readCard(t, dir, c.Card)
 			if made == nil {
@@ -85,6 +92,7 @@ func TestEval(t *testing.T) {
 				if made, err = g.Make(ctx, lines, roles, readPatient(t, dir, c.Meta), nil); err != nil {
 					t.Fatal(err)
 				}
+				AddDrugFixes(made, fixes)
 			}
 			cardSeconds := time.Since(started).Seconds()
 			texts := map[string]string{"card": made.Text}

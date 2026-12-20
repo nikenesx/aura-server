@@ -61,6 +61,11 @@ type Config struct {
 	// unreachable ASR (the GPU server is off) before it fails. 0 = forever.
 	ASRWaitMax time.Duration
 
+	// DrugLists (DRUG_LISTS, comma-separated clinic-id=path) are clinics' drug
+	// lists, one name per line: garbled names are put right before a card is
+	// made.
+	DrugLists map[string]string
+
 	// ReviewEnabled (REVIEW_ENABLED, default true) turns on the card review button
 	// when an LLM is configured. ReviewClinics (REVIEW_CLINICS, comma-separated
 	// clinic ids) limits it to a pilot; empty means every clinic. ReviewWaitMax
@@ -139,6 +144,19 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("REVIEW_ENABLED must be true or false")
 		}
 		cfg.ReviewEnabled = v
+	}
+	for _, pair := range strings.Split(os.Getenv("DRUG_LISTS"), ",") {
+		if pair = strings.TrimSpace(pair); pair == "" {
+			continue
+		}
+		id, path, ok := strings.Cut(pair, "=")
+		if !ok || strings.TrimSpace(id) == "" || strings.TrimSpace(path) == "" {
+			return Config{}, fmt.Errorf("DRUG_LISTS must be clinic-id=path pairs")
+		}
+		if cfg.DrugLists == nil {
+			cfg.DrugLists = map[string]string{}
+		}
+		cfg.DrugLists[strings.TrimSpace(id)] = strings.TrimSpace(path)
 	}
 	for _, id := range strings.Split(os.Getenv("REVIEW_CLINICS"), ",") {
 		if id = strings.TrimSpace(id); id != "" {

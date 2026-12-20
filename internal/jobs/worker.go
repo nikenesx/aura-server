@@ -135,6 +135,10 @@ type Worker struct {
 	templates Templates
 	layouter  Layouter
 
+	// drugs are clinics' drug lists by clinic id: names garbled in a recording
+	// are put right before the card is made.
+	drugs map[string]*card.Drugs
+
 	reviews  Reviews
 	reviewer ReviewMaker
 	// reviewWaitMax is how long a review waits for an unavailable LLM before it
@@ -214,6 +218,12 @@ func (w *Worker) EnablePatients(p Patients) {
 // template, when it has one. Call it before Start.
 func (w *Worker) EnableTemplates(t Templates, l Layouter) {
 	w.templates, w.layouter = t, l
+}
+
+// EnableDrugs puts garbled drug names right by each clinic's list (clinic id
+// to list). Call it before Start.
+func (w *Worker) EnableDrugs(lists map[string]*card.Drugs) {
+	w.drugs = lists
 }
 
 func (w *Worker) CardsEnabled() bool {
@@ -508,6 +518,12 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 	for i, p := range transcript.Phrases {
 		lines[i] = card.Line{Speaker: p.Speaker, Text: p.Text}
 	}
+	// The saved transcript stays as it was heard; the card is made from the
+	// lines with the clinic's drug names put right.
+	lines, drugFixes := w.drugs[a.ClinicID].Correct(lines)
+	if len(drugFixes) > 0 {
+		slog.Info("drug names put right", "id", a.ID, "count", len(drugFixes))
+	}
 
 	var roles map[string]string
 	if len(a.Roles) > 0 {
@@ -565,6 +581,7 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		slog.Error("card failed", "id", a.ID, "error", err)
 		return w.db.FailCard(ctx, a.ID, err.Error())
 	}
+	card.AddDrugFixes(c, drugFixes)
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return err
@@ -765,6 +782,8 @@ func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
 		for i, p := range transcript.Phrases {
 			in.Lines[i] = card.Line{Speaker: p.Speaker, Text: p.Text}
 		}
+		// The same lines the card was made from.
+		in.Lines, _ = w.drugs[a.ClinicID].Correct(in.Lines)
 	}
 	if len(a.Roles) > 0 {
 		_ = json.Unmarshal(a.Roles, &in.Roles)

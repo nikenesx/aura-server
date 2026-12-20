@@ -601,3 +601,29 @@ func TestNoTemplateOrFailedLayoutLeavesTheCardAlone(t *testing.T) {
 		t.Fatalf("the card must survive: %+v", a)
 	}
 }
+
+func TestCardIsMadeWithTheClinicsDrugNamesPutRight(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	id := e.addRecording(t)
+	heard := `{"text":"x","phrases":[{"text":"капли Диксометазон","speaker":"speaker_0"}]}`
+	_ = e.db.SaveTranscript(ctx, id, json.RawMessage(heard), nil, 1)
+	_ = e.db.SetStatus(ctx, id, store.StatusWritingCard, 50)
+
+	cards := &fakeCards{}
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(cards)
+	w.EnableDrugs(map[string]*card.Drugs{e.clinicID: card.ParseDrugs("Дексаметазон\n")})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_ = w.Start(runCtx)
+
+	a := waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	if lines := cards.lines.Load().([]card.Line); lines[0].Text != "капли Дексаметазон" {
+		t.Fatalf("the card was made from %+v", lines)
+	}
+	var tr Result
+	if err := json.Unmarshal(a.Transcript, &tr); err != nil || tr.Phrases[0].Text != "капли Диксометазон" {
+		t.Fatalf("the transcript must stay as heard: %s", a.Transcript)
+	}
+}

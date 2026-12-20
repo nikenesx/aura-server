@@ -97,6 +97,7 @@ func Run() error {
 		cards := card.NewGenerator(model, card.VetAppointment)
 		worker.EnableCards(cards)
 		worker.EnableTemplates(db, cards)
+		worker.EnableDrugs(loadDrugs(cfg.DrugLists))
 		layout = cards
 		if cfg.ReviewEnabled {
 			worker.EnableReviews(db, review.NewGenerator(model, cfg.LLMModel, cfg.ReviewMaxPromptTokens))
@@ -248,4 +249,20 @@ func setupLogger(level string) error {
 	slog.SetDefault(slog.New(handler))
 
 	return nil
+}
+
+// loadDrugs reads the clinics' drug lists. A list that cannot be read is left
+// out: cards are made as before.
+func loadDrugs(paths map[string]string) map[string]*card.Drugs {
+	lists := map[string]*card.Drugs{}
+	for clinic, path := range paths {
+		d, err := card.LoadDrugs(path)
+		if err != nil {
+			slog.Error("drug list left out", "clinic", clinic, "error", err)
+			continue
+		}
+		lists[clinic] = d
+		slog.Info("drug list loaded", "clinic", clinic, "names", d.Len())
+	}
+	return lists
 }
