@@ -1,0 +1,17 @@
+[Unit]
+Description=Aura GPU readings for the admin dashboard
+After=network-online.target wg-quick@wg0.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/aura-gpu-stats/gpu-stats.py
+DynamicUser=yes
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

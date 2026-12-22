@@ -5,6 +5,7 @@
   const REFRESH_MS = 30000;
   const $ = (id) => document.getElementById(id);
   let timer = null;
+  let view = location.hash === "#load" ? "load" : "overview";
 
   const STATUS = {
     uploading: "загружается",
@@ -67,9 +68,10 @@
   // --- data -------------------------------------------------------------
 
   async function load() {
+    const url = view === "load" ? "/admin/api/load" : "/admin/api/overview";
     let resp;
     try {
-      resp = await fetch("/admin/api/overview", { credentials: "same-origin", cache: "no-store" });
+      resp = await fetch(url, { credentials: "same-origin", cache: "no-store" });
     } catch (e) {
       showError("API не отвечает: " + e.message);
       renderServers(null);
@@ -86,7 +88,16 @@
     const data = await resp.json();
     $("load-error").hidden = true;
     showDash();
-    render(data);
+    if (view === "load") renderLoad(data);
+    else render(data);
+  }
+
+  function showView(v) {
+    view = v;
+    document.querySelectorAll(".tab").forEach((t) => t.setAttribute("aria-selected", String(t.dataset.view === v)));
+    $("view-overview").hidden = v !== "overview";
+    $("view-load").hidden = v !== "load";
+    history.replaceState(null, "", v === "load" ? "#load" : "#");
   }
 
   function showError(text) {
@@ -314,6 +325,210 @@
     el.innerHTML = items.map((e) => `<li><span class="when">${when(e.at)}${e.sent ? " · отправлено в Telegram" : ""}</span>${esc(e.text)}</li>`).join("");
   }
 
+
+  // --- load page ----------------------------------------------------------
+
+  const STAGES = { transcribe: "Распознавание речи", card: "Карта и шаблон", review: "Проверка карты" };
+  const fmtHour = (s) => s.slice(8, 10) + "." + s.slice(5, 7) + " " + s.slice(11, 16);
+  const pct = (v) => (v == null ? "—" : Math.round(v * 100) + "%");
+  const num = (v, d) => (v == null || !isFinite(v) ? "—" : v.toLocaleString("ru-RU", { maximumFractionDigits: d || 0 }));
+
+  function renderLoad(d) {
+    const last = d.gpu.length ? d.gpu[d.gpu.length - 1] : null;
+    $("now-badge").innerHTML = last && last.running > 0 ? statusPill("s-ok", "Модель работает: запросов " + num(last.running)) : "";
+    $("updated").textContent = "Обновлено " + fmtTime.format(new Date(d.generated_at)) + " МСК · автообновление каждые 30 с";
+    $("load-note").textContent = d.first_run
+      ? "Время этапов записывается с " + fmtDateTime.format(new Date(d.first_run)) + ". Чем больше приёмов, тем точнее оценка."
+      : "Время этапов ещё не записано: оно появится после первого приёма, обработанного после обновления сервера.";
+    renderCapacity(d.capacity, d.stages);
+    renderHours(d.hours, d.capacity.target_busy);
+    renderHourOfDay(d.hour_of_day, d.capacity.target_busy);
+    renderStages(d.stages);
+    renderGPUNow(d.gpu, d.gpu_sampling);
+    renderGPU(d.gpu);
+    renderClinicLoad(d.clinics);
+  }
+
+  function renderCapacity(c, stages) {
+    const card = stages.find((s) => s.stage === "card");
+    if (!c.known) {
+      $("cap").innerHTML = tile("Приёмов в час", "—", "нужен хотя бы один приём") + tile("Минут записи в час", "—", "");
+      return;
+    }
+    $("cap").innerHTML = [
+      tile("Приёмов в час", "≈ " + num(c.per_hour), "без заметной очереди · максимум " + num(c.max_per_hour)),
+      tile("Минут записи в час", "≈ " + num(c.audio_min_per_hour), "столько записей успевает без очереди"),
+      tile("Карта на приём", dur(c.card_sec), "в среднем, с раскладкой по шаблону"),
+      tile("Самый загруженный час", pct(c.peak_busy), c.peak_hour ? fmtHour(c.peak_hour) + " · предел " + pct(c.target_busy) : "за 7 дней"),
+      tile("Запас", c.headroom ? "× " + num(c.headroom, 1) : "—", "во столько раз можно поднять пик"),
+      tile("Ожидание карты", card ? dur(card.p90_wait_sec) : "—", card ? "у 90% приёмов не дольше · макс. " + dur(card.max_wait_sec) : ""),
+    ].join("");
+  }
+
+  // stackChart draws stacked bars (values are fractions of the hour) with the
+  // no-queue limit as a dashed line.
+  function stackChart(el, items, series, limit, label, labelEvery, tipText) {
+    const W = Math.max(el.clientWidth, 320), H = 220;
+    const pad = { l: 40, r: 8, t: 10, b: 24 };
+    // Scaled to the data: while the load is low the limit line sits above the chart.
+    const max = Math.max(0.08, ...items.map((it) => 1.2 * series.reduce((a, s) => a + (it[s.key] || 0), 0)));
+    const top = max > 0.5 ? Math.min(1, Math.ceil(max * 4) / 4) : Math.ceil(max * 20) / 20;
+    const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+    const bw = iw / items.length;
+    const barW = Math.max(1, Math.min(28, bw - (bw > 6 ? 2 : 0)));
+    const y = (v) => pad.t + ih - (Math.min(v, top) / top) * ih;
+    const parts = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">`];
+    const step = top > 0.5 ? 0.25 : top > 0.2 ? 0.1 : top > 0.1 ? 0.05 : 0.02;
+    for (let v = 0; v <= top + 1e-9; v += step) {
+      parts.push(`<line class="grid-line" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/>`);
+      parts.push(`<text class="axis" x="${pad.l - 6}" y="${y(v) + 4}" text-anchor="end">${Math.round(v * 100)}%</text>`);
+    }
+    items.forEach((it, i) => {
+      const x = pad.l + i * bw + (bw - barW) / 2;
+      let acc = 0;
+      series.forEach((s, k) => {
+        const v = it[s.key] || 0;
+        if (v <= 0) return;
+        const last = series.slice(k + 1).every((n) => !(it[n.key] > 0));
+        parts.push(bar(x, y(acc + v), barW, y(acc) - y(acc + v), s.cls, last));
+        acc += v;
+      });
+      const lab = labelEvery(it, i);
+      if (lab) parts.push(`<text class="axis" x="${x + barW / 2}" y="${H - 6}" text-anchor="middle">${esc(lab)}</text>`);
+      parts.push(`<rect class="hit" data-i="${i}" x="${pad.l + i * bw}" y="${pad.t}" width="${bw}" height="${ih}"/>`);
+    });
+    if (limit <= top) {
+      parts.push(`<line class="limit" x1="${pad.l}" x2="${W - pad.r}" y1="${y(limit)}" y2="${y(limit)}"/>`);
+    } else {
+      parts.push(`<text class="gap" x="${W - pad.r}" y="${pad.t + 12}" text-anchor="end">предел ${Math.round(limit * 100)}% — далеко выше графика</text>`);
+    }
+    parts.push("</svg>");
+    el.innerHTML = parts.join("");
+    el.querySelectorAll(".hit").forEach((r) => {
+      const it = items[+r.dataset.i];
+      r.addEventListener("mousemove", (e) => showTip(e, tipText(it)));
+      r.addEventListener("mouseleave", hideTip);
+    });
+  }
+
+  function renderHours(hours, limit) {
+    const items = hours.map((h) => ({ ...h, card: h.card_s / 3600, asr: h.transcribe_s / 3600, review: h.review_s / 3600 }));
+    stackChart($("hours-chart"), items,
+      [{ key: "card", cls: "s-card" }, { key: "asr", cls: "s-asr" }, { key: "review", cls: "s-review" }],
+      limit, "Занятость сервера по часам за 7 дней",
+      (it) => (it.hour.endsWith("T00:00") ? fmtDay.format(new Date(it.hour.slice(0, 10) + "T00:00:00Z")) : ""),
+      (it) => fmtHour(it.hour) + "\nПриёмов: " + it.appointments + " · записи " + num(it.audio_min, 1) + " мин" +
+        "\nКарта: " + pct(it.card) + " часа · распознавание: " + pct(it.asr) + (it.review ? " · проверка: " + pct(it.review) : "") +
+        (it.max_wait_sec > 1 ? "\nДольше всех ждал в очереди: " + dur(it.max_wait_sec) : ""));
+  }
+
+  function renderHourOfDay(rows, limit) {
+    const by = {};
+    rows.forEach((r) => (by[r.hour] = r));
+    const items = [];
+    for (let h = 0; h < 24; h++) {
+      const r = by[h] || { hour: h, days: 0, avg_card_s: 0, max_card_s: 0, max_appts: 0, avg_audio_min: 0 };
+      // The average sits on the baseline, the busiest hour's extra above it.
+      items.push({ ...r, avg: r.avg_card_s / 3600, max: Math.max(0, (r.max_card_s - r.avg_card_s) / 3600) });
+    }
+    stackChart($("hod-chart"), items, [{ key: "avg", cls: "s-card" }, { key: "max", cls: "s-max" }], limit,
+      "Занятость этапа карты по часам дня", (it) => (it.hour % 3 === 0 ? it.hour + ":00" : ""),
+      (it) => it.hour + ":00–" + (it.hour + 1) + ":00" + (it.days ? "\nДней с приёмами: " + it.days +
+        "\nСредняя занятость: " + pct(it.avg_card_s / 3600) + "\nСамая высокая: " + pct(it.max_card_s / 3600) +
+        "\nБольше всего приёмов за час: " + it.max_appts : "\nПриёмов не было"));
+  }
+
+  function renderStages(stages) {
+    table("stages", [["Этап"], ["Раз", "num"], ["Время, сред.", "num"], ["90%", "num"], ["На минуту записи", "num"], ["Ожидание, 90%", "num"]],
+      stages.map((s) => `<tr><td>${esc(STAGES[s.stage] || s.stage)}${s.failed ? ` <span class="muted">(ошибок ${s.failed})</span>` : ""}</td>
+        <td class="num">${s.runs}</td><td class="num">${dur(s.avg_sec)}</td><td class="num">${dur(s.p90_sec)}</td>
+        <td class="num">${s.sec_per_audio_min ? num(s.sec_per_audio_min, 1) + " с" : "—"}</td><td class="num">${dur(s.p90_wait_sec)}</td></tr>`),
+      "Записей ещё нет");
+  }
+
+  function renderGPUNow(samples, sampling) {
+    const s = samples.length ? samples[samples.length - 1] : null;
+    if (!sampling || !s) {
+      $("gpu-now").innerHTML = tile("Видеокарта", "—", sampling ? "первый снимок через 15 с" : "модель не настроена");
+      return;
+    }
+    const day = samples.filter((x) => x.gpu_util != null);
+    const peakUtil = day.length ? Math.max(...day.map((x) => x.gpu_util)) : null;
+    const peakTps = Math.max(0, ...samples.map((x) => x.gen_tps || 0));
+    $("gpu-now").innerHTML = [
+      tile("Загрузка GPU", s.gpu_util == null ? "—" : Math.round(s.gpu_util) + "%", peakUtil == null ? "нет данных с GPU-сервера" : "пик за сутки " + Math.round(peakUtil) + "%"),
+      tile("Запросов к модели", s.running == null ? "—" : num(s.running), s.waiting ? "ждут: " + num(s.waiting) : "очереди нет"),
+      tile("Память модели", s.kv_cache == null ? "—" : pct(s.kv_cache), "KV-кэш: место под одновременные запросы"),
+      tile("Скорость ответа", s.gen_tps == null ? "—" : num(s.gen_tps) + " ток/с", "пик за сутки " + num(peakTps) + " ток/с"),
+      tile("Видеопамять", s.mem_used_mib == null ? "—" : num(s.mem_used_mib / 1024, 1) + " ГБ", s.mem_total_mib ? "из " + num(s.mem_total_mib / 1024, 1) + " ГБ" : ""),
+      tile("Питание", s.power_w == null ? "—" : num(s.power_w) + " Вт", (s.power_limit_w ? "лимит " + num(s.power_limit_w) + " Вт" : "") + (s.temp_c != null ? " · " + num(s.temp_c) + " °C" : "")),
+    ].join("");
+  }
+
+  function renderGPU(samples) {
+    const el = $("gpu-chart");
+    const W = Math.max(el.clientWidth, 320), H = 220;
+    const pad = { l: 40, r: 40, t: 10, b: 24 };
+    if (samples.length < 2) {
+      el.innerHTML = `<svg viewBox="0 0 ${W} ${H}"><text class="gap" x="${W / 2}" y="${H / 2}" text-anchor="middle">Снимков пока мало</text></svg>`;
+      return;
+    }
+    const t0 = new Date(samples[0].at).getTime(), t1 = new Date(samples[samples.length - 1].at).getTime();
+    const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+    const x = (t) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * iw;
+    const y = (v) => pad.t + ih - (Math.min(v, 100) / 100) * ih;
+    const maxReq = Math.max(4, ...samples.map((s) => s.running || 0));
+    const yr = (v) => pad.t + ih - (v / maxReq) * ih;
+    const parts = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Загрузка видеокарты за сутки">`];
+    for (let v = 0; v <= 100; v += 25) {
+      parts.push(`<line class="grid-line" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/>`);
+      parts.push(`<text class="axis" x="${pad.l - 6}" y="${y(v) + 4}" text-anchor="end">${v}%</text>`);
+      parts.push(`<text class="axis" x="${W - pad.r + 6}" y="${y(v) + 4}">${num((v / 100) * maxReq, maxReq < 8 ? 1 : 0)}</text>`);
+    }
+    // A gap of over a minute between snapshots (a restart, the server down) breaks the line.
+    const line = (get, scale, cls) => {
+      let d = "", prev = null;
+      samples.forEach((s) => {
+        const v = get(s), t = new Date(s.at).getTime();
+        if (v == null) { prev = null; return; }
+        d += (prev == null || t - prev > 60000 ? "M" : "L") + x(t).toFixed(1) + "," + scale(v).toFixed(1);
+        prev = t;
+      });
+      return d ? `<path class="${cls}" d="${d}"/>` : "";
+    };
+    parts.push(line((s) => s.gpu_util, y, "l-card"));
+    parts.push(line((s) => (s.kv_cache == null ? null : s.kv_cache * 100), y, "l-asr"));
+    parts.push(line((s) => s.running, yr, "l-review"));
+    for (let k = 0; k <= 6; k++) {
+      const t = t0 + ((t1 - t0) * k) / 6;
+      parts.push(`<text class="axis" x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTime.format(new Date(t))}</text>`);
+    }
+    parts.push(`<rect class="hit" x="${pad.l}" y="${pad.t}" width="${iw}" height="${ih}"/>`);
+    parts.push("</svg>");
+    el.innerHTML = parts.join("");
+    const hit = el.querySelector(".hit");
+    hit.addEventListener("mousemove", (e) => {
+      const box = hit.getBoundingClientRect();
+      const t = t0 + ((e.clientX - box.left) / box.width) * (t1 - t0);
+      let best = samples[0];
+      for (const s of samples) if (Math.abs(new Date(s.at).getTime() - t) < Math.abs(new Date(best.at).getTime() - t)) best = s;
+      showTip(e, fmtTime.format(new Date(best.at)) +
+        "\nЗагрузка GPU: " + (best.gpu_util == null ? "—" : Math.round(best.gpu_util) + "%") +
+        "\nKV-кэш: " + pct(best.kv_cache) + "\nЗапросов: " + num(best.running) + (best.waiting ? " · ждут " + num(best.waiting) : "") +
+        "\nОтвет: " + num(best.gen_tps) + " ток/с · чтение: " + num(best.prompt_tps) + " ток/с" +
+        (best.power_w != null ? "\nПитание: " + num(best.power_w) + " Вт" : ""));
+    });
+    hit.addEventListener("mouseleave", hideTip);
+  }
+
+  function renderClinicLoad(items) {
+    const total = items.reduce((a, c) => a + c.card_s, 0) || 1;
+    table("clinic-load", [["Клиника"], ["Приёмов", "num"], ["Минут записи", "num"], ["Дней с приёмами", "num"], ["Больше всего за час", "num"], ["Доля работы сервера", "num"]],
+      items.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${c.appointments}</td><td class="num">${num(c.audio_min)}</td>
+        <td class="num">${c.active_days}</td><td class="num">${c.peak_hour_appts}</td><td class="num">${pct(c.card_s / total)}</td></tr>`),
+      "Записей ещё нет");
+  }
+
   // --- events -----------------------------------------------------------
 
   $("login-form").addEventListener("submit", async (e) => {
@@ -340,11 +555,16 @@
     showLogin();
   });
   $("refresh").addEventListener("click", load);
+  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
+    showView(t.dataset.view);
+    load();
+  }));
   let resizeTimer;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(load, 300);
   });
 
+  showView(view);
   load().then(() => { if (!$("dash").hidden) start(); });
 })();

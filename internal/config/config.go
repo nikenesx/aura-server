@@ -31,9 +31,12 @@ type Config struct {
 	UploadTimeout time.Duration
 	// LLMURL is the OpenAI-compatible server for appointment cards; empty
 	// disables cards.
-	LLMURL     string
-	LLMModel   string
-	LLMTimeout time.Duration
+	LLMURL string
+	// GPUStatsURL (GPU_STATS_URL) is the GPU server's readings service
+	// (deploy/gpu/stats) for the admin load page; empty leaves them out.
+	GPUStatsURL string
+	LLMModel    string
+	LLMTimeout  time.Duration
 
 	// DatabaseURL is the PostgreSQL connection string of the application role.
 	// In production it is a unix socket: postgres:///aura?host=/var/run/postgresql&user=aura_app
@@ -108,6 +111,7 @@ func Load() (Config, error) {
 		ASRURL:         strings.TrimRight(envOrDefault("ASR_URL", "http://127.0.0.1:8090"), "/"),
 		MaxUploadBytes: defaultMaxUploadBytes,
 		LLMURL:         strings.TrimRight(os.Getenv("LLM_URL"), "/"),
+		GPUStatsURL:    strings.TrimSpace(os.Getenv("GPU_STATS_URL")),
 		LLMModel:       envOrDefault("LLM_MODEL", "t-lite"),
 		DatabaseURL:    os.Getenv("DATABASE_URL"),
 		S3Endpoint:     strings.TrimRight(os.Getenv("S3_ENDPOINT"), "/"),

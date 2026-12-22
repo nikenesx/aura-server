@@ -16,6 +16,7 @@ import (
 	"github.com/nikenesx/aura-server/internal/auth"
 	"github.com/nikenesx/aura-server/internal/card"
 	"github.com/nikenesx/aura-server/internal/config"
+	"github.com/nikenesx/aura-server/internal/gpustats"
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/jobs"
 	"github.com/nikenesx/aura-server/internal/llm"
@@ -172,6 +173,13 @@ func Run() error {
 		adminHandler.Health = watchHealth
 		adminHandler.GPUProgress = asr.Progress
 		adminHandler.Alerts = monitor.Events
+		adminHandler.Loads = db
+		if cfg.LLMURL != "" {
+			sampler := gpustats.New(cfg.LLMURL, cfg.GPUStatsURL)
+			background.Add(1)
+			go func() { defer background.Done(); sampler.Run(ctx) }()
+			adminHandler.GPU = sampler.Samples
+		}
 	} else {
 		slog.Warn("ADMIN_TOKEN is empty, the admin dashboard is off")
 	}

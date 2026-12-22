@@ -226,6 +226,25 @@ func (w *Worker) EnableDrugs(lists map[string]*card.Drugs) {
 	w.drugs = lists
 }
 
+// runRecorder keeps each piece of work for the load dashboard.
+type runRecorder interface {
+	RecordRun(ctx context.Context, r store.Run) error
+}
+
+// recordRun keeps a piece of work done; a failure to keep it only costs the
+// dashboard a row. It outlives a shutdown that cut the work short.
+func (w *Worker) recordRun(r store.Run) {
+	rr, ok := w.db.(runRecorder)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rr.RecordRun(ctx, r); err != nil {
+		slog.Warn("work run not recorded", "id", r.AppointmentID, "stage", r.Stage, "error", err)
+	}
+}
+
 func (w *Worker) CardsEnabled() bool {
 	return w.cards != nil
 }
@@ -399,6 +418,7 @@ func (w *Worker) run(ctx context.Context, wakeCh <-chan struct{}, handle func(co
 }
 
 func (w *Worker) transcribe(ctx context.Context, a store.Appointment) error {
+	begun := time.Now()
 	if err := w.db.SetStatus(ctx, a.ID, store.StatusTranscribing, ProgressTranscribing); err != nil {
 		return err
 	}
@@ -411,6 +431,8 @@ func (w *Worker) transcribe(ctx context.Context, a store.Appointment) error {
 			return ctx.Err()
 		}
 		slog.Error("transcribe failed", "id", a.ID, "error", err)
+		w.recordRun(store.Run{AppointmentID: a.ID, ClinicID: a.ClinicID, Stage: store.StageTranscribe,
+			ReadyAt: a.UpdatedAt, StartedAt: begun, FinishedAt: time.Now()})
 		return w.db.Fail(ctx, a.ID, err.Error())
 	}
 
@@ -431,6 +453,8 @@ func (w *Worker) transcribe(ctx context.Context, a store.Appointment) error {
 		return err
 	}
 	slog.Info("transcribe done", "id", a.ID, "phrases", len(result.Phrases))
+	w.recordRun(store.Run{AppointmentID: a.ID, ClinicID: a.ClinicID, Stage: store.StageTranscribe, OK: true,
+		AudioSec: result.Duration, Phrases: len(result.Phrases), ReadyAt: a.UpdatedAt, StartedAt: begun, FinishedAt: time.Now()})
 
 	if w.cards == nil {
 		return w.db.FailCard(ctx, a.ID, CardsDisabled)
@@ -510,6 +534,7 @@ func (w *Worker) pollASR(ctx context.Context, id string, p ProgressReporter) {
 }
 
 func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
+	begun := time.Now()
 	var transcript Result
 	if err := json.Unmarshal(a.Transcript, &transcript); err != nil {
 		return w.db.FailCard(ctx, a.ID, "transcript is unreadable: "+err.Error())
@@ -579,6 +604,8 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 			return err
 		}
 		slog.Error("card failed", "id", a.ID, "error", err)
+		w.recordRun(store.Run{AppointmentID: a.ID, ClinicID: a.ClinicID, Stage: store.StageCard,
+			AudioSec: a.DurationSec, Phrases: len(lines), ReadyAt: a.UpdatedAt, StartedAt: begun, FinishedAt: time.Now()})
 		return w.db.FailCard(ctx, a.ID, err.Error())
 	}
 	card.AddDrugFixes(c, drugFixes)
@@ -598,7 +625,11 @@ func (w *Worker) makeCard(ctx context.Context, a store.Appointment) error {
 		}
 	}
 	slog.Info("card done", "id", a.ID, "phrases", len(lines), "seconds", time.Since(started).Seconds())
+	laying := time.Now()
 	w.layOut(ctx, a, c, lines, roles)
+	w.recordRun(store.Run{AppointmentID: a.ID, ClinicID: a.ClinicID, Stage: store.StageCard, OK: true,
+		AudioSec: a.DurationSec, Phrases: len(lines), LayoutSec: time.Since(laying).Seconds(),
+		ReadyAt: a.UpdatedAt, StartedAt: begun, FinishedAt: time.Now()})
 	return nil
 }
 
@@ -757,6 +788,7 @@ func (w *Worker) runReviews(ctx context.Context) {
 }
 
 func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
+	begun := time.Now()
 	a, err := w.reviews.Appointment(ctx, r.AppointmentID, "")
 	if errors.Is(err, store.ErrNotFound) {
 		return w.reviews.FailReview(ctx, r.ID, "приём не найден")
@@ -830,6 +862,8 @@ func (w *Worker) makeReview(ctx context.Context, r store.Review) error {
 	}
 	slog.Info("review done", "id", r.ID, "appointment", a.ID, "mode", out.Mode, "items", len(out.Items),
 		"dropped", out.Dropped, "seconds", time.Since(started).Seconds())
+	w.recordRun(store.Run{AppointmentID: a.ID, ClinicID: a.ClinicID, Stage: store.StageReview, OK: true,
+		AudioSec: a.DurationSec, Phrases: len(in.Lines), ReadyAt: r.CreatedAt, StartedAt: begun, FinishedAt: time.Now()})
 	return nil
 }
 

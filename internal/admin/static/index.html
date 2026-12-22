@@ -34,6 +34,12 @@
     </header>
     <p id="load-error" class="error banner" role="alert" hidden></p>
 
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" class="tab" data-view="overview" aria-selected="true">Обзор</button>
+      <button type="button" role="tab" class="tab" data-view="load" aria-selected="false">Нагрузка</button>
+    </nav>
+
+    <div id="view-overview">
     <h2>Серверы</h2>
     <div id="servers" class="grid servers"></div>
 
@@ -70,6 +76,59 @@
     <div class="card">
       <h3>Врачи и приложение</h3>
       <div class="table-wrap"><table id="users"></table></div>
+    </div>
+    </div>
+
+    <div id="view-load" hidden>
+      <p id="load-note" class="muted note"></p>
+
+      <h2>Ёмкость сервера</h2>
+      <div id="cap" class="grid kpis"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3>Занятость по часам, 7 дней</h3>
+          <div class="legend">
+            <span><i class="sw sw-card"></i>Карта</span>
+            <span><i class="sw sw-asr"></i>Распознавание</span>
+            <span><i class="sw sw-review"></i>Проверка</span>
+            <span><i class="sw sw-limit"></i>Предел без очереди</span>
+          </div>
+        </div>
+        <p class="muted small">Доля часа, которую сервер был занят этой работой. Карты делаются по одной, поэтому выше линии приёмы начинают ждать друг друга.</p>
+        <div id="hours-chart" class="chart"></div>
+      </div>
+
+      <div class="card">
+        <h3>Час дня: когда клиники грузят сервер, 30 дней</h3>
+        <p class="muted small">Занятость этапа карты: средняя (яркая часть) и самая высокая за час. Время московское.</p>
+        <div id="hod-chart" class="chart"></div>
+      </div>
+
+      <div class="card">
+        <h3>Этапы, 30 дней</h3>
+        <div class="table-wrap"><table id="stages"></table></div>
+      </div>
+
+      <h2>Видеокарта сейчас</h2>
+      <div id="gpu-now" class="grid kpis"></div>
+      <div class="card">
+        <div class="card-head">
+          <h3>Видеокарта и модель, последние сутки</h3>
+          <div class="legend">
+            <span><i class="sw sw-card"></i>Загрузка GPU, %</span>
+            <span><i class="sw sw-asr"></i>Память модели (KV-кэш), %</span>
+            <span><i class="sw sw-review"></i>Запросов к модели</span>
+          </div>
+        </div>
+        <p class="muted small">Снимок каждые 15 секунд, хранится в памяти сервера: после перезапуска график начинается заново.</p>
+        <div id="gpu-chart" class="chart"></div>
+      </div>
+
+      <div class="card">
+        <h3>Клиники, 30 дней</h3>
+        <div class="table-wrap"><table id="clinic-load"></table></div>
+      </div>
     </div>
   </section>
   <div id="tip" class="tip" hidden></div>

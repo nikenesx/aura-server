@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/nikenesx/aura-server/internal/alerts"
+	"github.com/nikenesx/aura-server/internal/gpustats"
 	"github.com/nikenesx/aura-server/internal/health"
 	"github.com/nikenesx/aura-server/internal/httpx"
 	"github.com/nikenesx/aura-server/internal/store"
@@ -45,6 +46,10 @@ type Handler struct {
 	GPUProgress func(context.Context) (fraction float64, active bool, err error)
 	// Alerts lists the latest alerts; nil leaves them out.
 	Alerts func() []alerts.Event
+	// Loads reads the work the GPU server did; nil leaves the load page empty.
+	Loads LoadSource
+	// GPU lists the latest readings of the GPU server; nil leaves them out.
+	GPU func() []gpustats.Sample
 
 	now   func() time.Time
 	fails failures
@@ -83,6 +88,7 @@ func (h *Handler) Routes(r chi.Router) {
 		r.Post("/login", h.login)
 		r.Post("/logout", h.logout)
 		r.With(h.require).Get("/api/overview", h.overview)
+		r.With(h.require).Get("/api/load", h.load)
 	})
 }
 

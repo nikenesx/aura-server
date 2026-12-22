@@ -627,3 +627,36 @@ func TestCardIsMadeWithTheClinicsDrugNamesPutRight(t *testing.T) {
 		t.Fatalf("the transcript must stay as heard: %s", a.Transcript)
 	}
 }
+
+func TestEveryPieceOfWorkIsRecordedForTheLoadPage(t *testing.T) {
+	e := newEnv(t)
+	id := e.addRecording(t)
+	w := newTestWorker(e, &fakeRunner{})
+	w.EnableCards(&fakeCards{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = w.Start(ctx)
+	waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+
+	// The card's run is kept after the card is saved: give it a moment.
+	var l store.Load
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var err error
+		if l, err = e.db.Load(context.Background(), 30, 1); err != nil {
+			t.Fatal(err)
+		}
+		if len(l.Stages) == 2 || time.Now().After(deadline) {
+			break
+		}
+	}
+	runs := map[string]int{}
+	for _, s := range l.Stages {
+		runs[s.Stage] = s.Runs
+		if s.Stage == store.StageTranscribe && s.AvgAudio != 61.5 {
+			t.Errorf("transcribe audio %v", s.AvgAudio)
+		}
+	}
+	if runs[store.StageTranscribe] != 1 || runs[store.StageCard] != 1 {
+		t.Fatalf("runs %v", runs)
+	}
+}
