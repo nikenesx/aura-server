@@ -50,11 +50,54 @@ func TestLoadSumsUpTheWorkDone(t *testing.T) {
 	if busy != 155 || appts != 2 || len(l.Hours) < 7*24 {
 		t.Fatalf("hours: %d of them, card %v s, %d appointments", len(l.Hours), busy, appts)
 	}
+	// Everything started at once and the longest took 90 s: the GPU was busy for those.
+	busy = 0
+	for _, h := range l.Hours {
+		busy += h.BusyS
+	}
+	if busy != 90 || l.BusySec != 90 || l.AudioMin != 60 {
+		t.Fatalf("busy %v s by the hour, %v s in all, %v recorded minutes", busy, l.BusySec, l.AudioMin)
+	}
+	if l.Clinics[0].WorkS != 205 {
+		t.Fatalf("clinic's work %v s", l.Clinics[0].WorkS)
+	}
 	if len(l.HourOfDay) != 1 || l.HourOfDay[0].MaxAppts != 2 {
 		t.Fatalf("hour of day %+v", l.HourOfDay)
 	}
 	if len(l.Clinics) != 1 || l.Clinics[0].Appointments != 2 || l.Clinics[0].AudioMin != 60 || l.Clinics[0].PeakHourAppt != 2 {
 		t.Fatalf("clinics %+v", l.Clinics)
+	}
+}
+
+// Work that runs past the hour is split between the hours, and a pause between
+// two pieces of work is not busy time.
+func TestLoadSplitsBusyTimeByTheHour(t *testing.T) {
+	e := storetest.New(t)
+	hour := time.Now().Truncate(time.Hour).Add(-3 * time.Hour)
+	add := func(stage string, from, to time.Duration) {
+		t.Helper()
+		r := store.Run{AppointmentID: store.NewID(), ClinicID: e.Clinic.ID, Stage: stage, OK: true, AudioSec: 600,
+			StartedAt: hour.Add(from), FinishedAt: hour.Add(to)}
+		if err := e.DB.RecordRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(store.StageTranscribe, 10*time.Minute, 11*time.Minute)
+	add(store.StageTranscribe, 58*time.Minute, 60*time.Minute)
+	add(store.StageCard, 59*time.Minute, 63*time.Minute)
+
+	l, err := e.DB.Load(ctx, 30, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []float64
+	for _, h := range l.Hours {
+		if h.BusyS > 0 {
+			got = append(got, h.BusyS)
+		}
+	}
+	if len(got) != 2 || got[0] != 180 || got[1] != 180 || l.BusySec != 360 || len(l.HourOfDay) != 2 {
+		t.Fatalf("busy by hour %v, in all %v, hours of day %+v", got, l.BusySec, l.HourOfDay)
 	}
 }
 

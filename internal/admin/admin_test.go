@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -47,20 +48,20 @@ func TestCookieExpiresAndDependsOnTheToken(t *testing.T) {
 	}
 }
 
-func TestCapacityComesFromTheCardStage(t *testing.T) {
+func TestCapacityComesFromTheTimeTheGPUWasBusy(t *testing.T) {
 	l := store.Load{
-		Stages: []store.StageLoad{{Stage: store.StageTranscribe, Runs: 10, AvgSec: 20}, {Stage: store.StageCard, Runs: 10, AvgSec: 72, SecPerAudioMin: 2}},
-		Hours:  []store.HourLoad{{Hour: time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC), CardS: 720}, {CardS: 360}},
+		// The load test of 2026-12-23: twelve half-hour recordings in 921 s.
+		BusySec: 921, AudioMin: 360,
+		Hours: []store.HourLoad{{Hour: time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC), CardS: 900, BusyS: 720}, {BusyS: 360}},
 	}
 	c := capacity(l)
-	// 72 s a card: 50 an hour flat out, 30 at 60% busy; 2 s a recorded minute: 1080 minutes.
-	if !c.Known || c.MaxPerHour != 50 || c.PerHour != 30 || c.AudioMinPerHour != 1080 {
+	if !c.Known || math.Round(c.VisitSec) != 77 || math.Round(c.MaxPerHour) != 47 || math.Round(c.PerHour) != 28 || math.Round(c.AudioMinPerHour) != 844 {
 		t.Fatalf("capacity %+v", c)
 	}
 	if c.PeakBusy != 0.2 || c.PeakHour != "2026-12-22T11:00" || c.Headroom != 3 {
 		t.Fatalf("peak %+v", c)
 	}
 	if capacity(store.Load{}).Known {
-		t.Fatal("no cards, no capacity")
+		t.Fatal("no work, no capacity")
 	}
 }

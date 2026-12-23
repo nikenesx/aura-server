@@ -16,9 +16,11 @@ import (
 const (
 	loadDays     = 30
 	loadHourDays = 7
-	// targetBusy is how busy the card stage may be in an hour before the
-	// appointments of that hour start waiting for each other noticeably: the
-	// worker makes one card at a time, so the queue grows fast past it.
+	// visitMin is the appointment the capacity is given for, in recorded minutes.
+	visitMin = 30
+	// targetBusy is how busy the GPU may be in an hour before the
+	// appointments of that hour start waiting for each other noticeably:
+	// past it the queue grows fast.
 	targetBusy = 0.6
 )
 
@@ -47,14 +49,15 @@ type hourView struct {
 	TranscribeS  float64 `json:"transcribe_s"`
 	CardS        float64 `json:"card_s"`
 	ReviewS      float64 `json:"review_s"`
+	BusyS        float64 `json:"busy_s"`
 	MaxWaitSec   float64 `json:"max_wait_sec"`
 }
 
 type hourOfDayView struct {
 	Hour        int     `json:"hour"`
 	Days        int     `json:"days"`
-	AvgCardS    float64 `json:"avg_card_s"`
-	MaxCardS    float64 `json:"max_card_s"`
+	AvgBusyS    float64 `json:"avg_busy_s"`
+	MaxBusyS    float64 `json:"max_busy_s"`
 	MaxAppts    int     `json:"max_appts"`
 	AvgAudioMin float64 `json:"avg_audio_min"`
 }
@@ -63,18 +66,23 @@ type clinicLoadView struct {
 	Name         string  `json:"name"`
 	Appointments int     `json:"appointments"`
 	AudioMin     float64 `json:"audio_min"`
-	CardS        float64 `json:"card_s"`
+	WorkS        float64 `json:"work_s"`
 	PeakHourAppt int     `json:"peak_hour_appts"`
 	ActiveDays   int     `json:"active_days"`
 }
 
-// capacityView is what the server could take, worked out from how long the
-// card stage, the narrow one, takes per appointment and per recorded minute.
+// capacityView is what the server could take, worked out from how long the GPU
+// was busy per recorded minute. The time counts once when a recording is
+// transcribed while a card is made: a load test on 2026-12-23 showed that the
+// two slow each other down, so neither stage alone tells the limit.
 type capacityView struct {
 	Known bool `json:"known"`
-	// CardSec is the average card stage per appointment (making and laying out).
-	CardSec float64 `json:"card_sec"`
-	// MaxPerHour is appointments an hour with the card stage busy all the time;
+	// VisitMin is the length of the appointment the figures are for: real ones
+	// vary, and a few short tests would make the server look faster than it is.
+	VisitMin float64 `json:"visit_min"`
+	// VisitSec is how long the GPU works on such an appointment.
+	VisitSec float64 `json:"visit_sec"`
+	// MaxPerHour is appointments an hour with the GPU busy all the time;
 	// PerHour at targetBusy, where waits stay short.
 	MaxPerHour float64 `json:"max_per_hour"`
 	PerHour    float64 `json:"per_hour"`
@@ -128,7 +136,7 @@ func (h *Handler) load(w http.ResponseWriter, r *http.Request) {
 	for _, x := range l.Hours {
 		out.Hours = append(out.Hours, hourView{
 			Hour: x.Hour.Format("2006-01-02T15:04"), Appointments: x.Appointments, AudioMin: x.AudioMin,
-			TranscribeS: x.TranscribeS, CardS: x.CardS, ReviewS: x.ReviewS, MaxWaitSec: x.MaxWaitSec,
+			TranscribeS: x.TranscribeS, CardS: x.CardS, ReviewS: x.ReviewS, BusyS: x.BusyS, MaxWaitSec: x.MaxWaitSec,
 		})
 	}
 	for _, x := range l.HourOfDay {
@@ -146,21 +154,17 @@ func (h *Handler) load(w http.ResponseWriter, r *http.Request) {
 }
 
 func capacity(l store.Load) capacityView {
-	c := capacityView{TargetBusy: targetBusy}
-	for _, s := range l.Stages {
-		if s.Stage != store.StageCard || s.Runs == 0 || s.AvgSec <= 0 {
-			continue
-		}
+	c := capacityView{TargetBusy: targetBusy, VisitMin: visitMin}
+	if l.BusySec > 0 && l.AudioMin > 0 {
+		perMin := l.BusySec / l.AudioMin
 		c.Known = true
-		c.CardSec = s.AvgSec
-		c.MaxPerHour = 3600 / s.AvgSec
-		c.PerHour = targetBusy * 3600 / s.AvgSec
-		if s.SecPerAudioMin > 0 {
-			c.AudioMinPerHour = targetBusy * 3600 / s.SecPerAudioMin
-		}
+		c.VisitSec = perMin * visitMin
+		c.MaxPerHour = 3600 / c.VisitSec
+		c.PerHour = targetBusy * c.MaxPerHour
+		c.AudioMinPerHour = targetBusy * 3600 / perMin
 	}
 	for _, x := range l.Hours {
-		if busy := x.CardS / 3600; busy > c.PeakBusy {
+		if busy := x.BusyS / 3600; busy > c.PeakBusy {
 			c.PeakBusy, c.PeakHour = busy, x.Hour.Format("2006-01-02T15:04")
 		}
 	}

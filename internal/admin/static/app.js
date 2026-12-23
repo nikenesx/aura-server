@@ -356,9 +356,9 @@
       return;
     }
     $("cap").innerHTML = [
-      tile("Приёмов в час", "≈ " + num(c.per_hour), "без заметной очереди · максимум " + num(c.max_per_hour)),
+      tile("Приёмов в час", "≈ " + num(c.per_hour), "по " + num(c.visit_min) + " минут, без заметной очереди · максимум " + num(c.max_per_hour)),
       tile("Минут записи в час", "≈ " + num(c.audio_min_per_hour), "столько записей успевает без очереди"),
-      tile("Карта на приём", dur(c.card_sec), "в среднем, с раскладкой по шаблону"),
+      tile("Работы на приём", dur(c.visit_sec), "видеокарта на " + num(c.visit_min) + " минут записи: речь, карта, проверка"),
       tile("Самый загруженный час", pct(c.peak_busy), c.peak_hour ? fmtHour(c.peak_hour) + " · предел " + pct(c.target_busy) : "за 7 дней"),
       tile("Запас", c.headroom ? "× " + num(c.headroom, 1) : "—", "во столько раз можно поднять пик"),
       tile("Ожидание карты", card ? dur(card.p90_wait_sec) : "—", card ? "у 90% приёмов не дольше · макс. " + dur(card.max_wait_sec) : ""),
@@ -412,13 +412,20 @@
   }
 
   function renderHours(hours, limit) {
-    const items = hours.map((h) => ({ ...h, card: h.card_s / 3600, asr: h.transcribe_s / 3600, review: h.review_s / 3600 }));
+    // The stages overlap, so their bars are drawn to add up to the time the GPU
+    // was busy; the tip gives each stage's own time.
+    const items = hours.map((h) => {
+      const sum = h.card_s + h.transcribe_s + h.review_s;
+      const k = sum > 0 ? h.busy_s / sum / 3600 : 0;
+      return { ...h, card: h.card_s * k, asr: h.transcribe_s * k, review: h.review_s * k };
+    });
     stackChart($("hours-chart"), items,
       [{ key: "card", cls: "s-card" }, { key: "asr", cls: "s-asr" }, { key: "review", cls: "s-review" }],
       limit, "Занятость сервера по часам за 7 дней",
       (it) => (it.hour.endsWith("T00:00") ? fmtDay.format(new Date(it.hour.slice(0, 10) + "T00:00:00Z")) : ""),
       (it) => fmtHour(it.hour) + "\nПриёмов: " + it.appointments + " · записи " + num(it.audio_min, 1) + " мин" +
-        "\nКарта: " + pct(it.card) + " часа · распознавание: " + pct(it.asr) + (it.review ? " · проверка: " + pct(it.review) : "") +
+        "\nВидеокарта занята: " + pct(it.busy_s / 3600) + " часа" +
+        "\nКарта: " + dur(it.card_s) + " · распознавание: " + dur(it.transcribe_s) + (it.review_s ? " · проверка: " + dur(it.review_s) : "") +
         (it.max_wait_sec > 1 ? "\nДольше всех ждал в очереди: " + dur(it.max_wait_sec) : ""));
   }
 
@@ -427,14 +434,14 @@
     rows.forEach((r) => (by[r.hour] = r));
     const items = [];
     for (let h = 0; h < 24; h++) {
-      const r = by[h] || { hour: h, days: 0, avg_card_s: 0, max_card_s: 0, max_appts: 0, avg_audio_min: 0 };
+      const r = by[h] || { hour: h, days: 0, avg_busy_s: 0, max_busy_s: 0, max_appts: 0, avg_audio_min: 0 };
       // The average sits on the baseline, the busiest hour's extra above it.
-      items.push({ ...r, avg: r.avg_card_s / 3600, max: Math.max(0, (r.max_card_s - r.avg_card_s) / 3600) });
+      items.push({ ...r, avg: r.avg_busy_s / 3600, max: Math.max(0, (r.max_busy_s - r.avg_busy_s) / 3600) });
     }
     stackChart($("hod-chart"), items, [{ key: "avg", cls: "s-card" }, { key: "max", cls: "s-max" }], limit,
-      "Занятость этапа карты по часам дня", (it) => (it.hour % 3 === 0 ? it.hour + ":00" : ""),
+      "Занятость видеокарты по часам дня", (it) => (it.hour % 3 === 0 ? it.hour + ":00" : ""),
       (it) => it.hour + ":00–" + (it.hour + 1) + ":00" + (it.days ? "\nДней с приёмами: " + it.days +
-        "\nСредняя занятость: " + pct(it.avg_card_s / 3600) + "\nСамая высокая: " + pct(it.max_card_s / 3600) +
+        "\nСредняя занятость: " + pct(it.avg_busy_s / 3600) + "\nСамая высокая: " + pct(it.max_busy_s / 3600) +
         "\nБольше всего приёмов за час: " + it.max_appts : "\nПриёмов не было"));
   }
 
@@ -522,10 +529,10 @@
   }
 
   function renderClinicLoad(items) {
-    const total = items.reduce((a, c) => a + c.card_s, 0) || 1;
+    const total = items.reduce((a, c) => a + c.work_s, 0) || 1;
     table("clinic-load", [["Клиника"], ["Приёмов", "num"], ["Минут записи", "num"], ["Дней с приёмами", "num"], ["Больше всего за час", "num"], ["Доля работы сервера", "num"]],
       items.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${c.appointments}</td><td class="num">${num(c.audio_min)}</td>
-        <td class="num">${c.active_days}</td><td class="num">${c.peak_hour_appts}</td><td class="num">${pct(c.card_s / total)}</td></tr>`),
+        <td class="num">${c.active_days}</td><td class="num">${c.peak_hour_appts}</td><td class="num">${pct(c.work_s / total)}</td></tr>`),
       "Записей ещё нет");
   }
 
