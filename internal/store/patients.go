@@ -204,6 +204,11 @@ func (s *DB) AdoptPatient(ctx context.Context, appointmentID, clinicID string, p
 		if has {
 			return ErrNotFound
 		}
+		// Two cards may be made at once: visits of one new patient must not both
+		// find nobody and register them twice.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('adopt:' || $1, 0))`, clinicID); err != nil {
+			return err
+		}
 		var err error
 		// A name alone is not enough to say two animals are one: it takes the owner too.
 		if p.OwnerName != "" {

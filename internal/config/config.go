@@ -81,6 +81,10 @@ type Config struct {
 	ReviewWaitMax         time.Duration
 	ReviewMaxPromptTokens int
 
+	// CardsAtOnce (CARDS_AT_ONCE, 1 to 4, default 2) is how many cards are made
+	// side by side; 1 goes back to one at a time.
+	CardsAtOnce int
+
 	SessionTTL time.Duration
 
 	// IntegrationsKey (INTEGRATIONS_KEY, base64 of 32 bytes) encrypts the API
@@ -123,6 +127,7 @@ func Load() (Config, error) {
 		S3PathStyle:    true,
 		UploadPartSize: defaultPartSize,
 		ReviewEnabled:  true,
+		CardsAtOnce:    2,
 	}
 	cfg.AdminToken = strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	if cfg.AdminToken != "" && len(cfg.AdminToken) < 24 {
@@ -210,6 +215,14 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("DB_MAX_CONNS must be an integer of at least 2")
 		}
 		cfg.DBMaxConns = int32(n)
+	}
+
+	if raw := os.Getenv("CARDS_AT_ONCE"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 4 {
+			return Config{}, fmt.Errorf("CARDS_AT_ONCE must be an integer from 1 to 4")
+		}
+		cfg.CardsAtOnce = n
 	}
 
 	if raw := os.Getenv("INTEGRATIONS_KEY"); raw != "" {

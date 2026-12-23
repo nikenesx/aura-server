@@ -1,0 +1,15 @@
+[Unit]
+Description=Aura GPU power limit
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Persistence mode keeps the driver loaded, and with it the limit, while no
+# program uses the GPU. 350 W of 450 costs next to no speed (load test of
+# 2026-12-23) and softens the power spikes suspected of dropping the network.
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -pl 350
+ExecStop=/usr/bin/nvidia-smi -pl 450
+
+[Install]
+WantedBy=multi-user.target

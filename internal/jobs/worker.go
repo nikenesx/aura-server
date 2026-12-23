@@ -48,7 +48,7 @@ const (
 )
 
 type Appointments interface {
-	Next(ctx context.Context, statuses ...store.Status) (store.Appointment, error)
+	NextInTurn(ctx context.Context, busy, served []string, statuses ...store.Status) (store.Appointment, error)
 	ResetInterrupted(ctx context.Context) (int64, error)
 	AcquireWorkerLock(ctx context.Context) (*store.WorkerLock, bool, error)
 	SetStatus(ctx context.Context, id string, status store.Status, progress int) error
@@ -148,6 +148,9 @@ type Worker struct {
 	// audioURLTTL is how long the link given to ASR stays valid.
 	audioURLTTL time.Duration
 
+	// cardsAtOnce is how many cards are made side by side.
+	cardsAtOnce int
+
 	wakeTranscribe chan struct{}
 	wakeCards      chan struct{}
 	wakeReviews    chan struct{}
@@ -174,6 +177,7 @@ func NewWorker(db Appointments, recordings Recordings, runner Runner) *Worker {
 		audio:          recordings,
 		runner:         runner,
 		audioURLTTL:    2 * time.Hour,
+		cardsAtOnce:    1,
 		wakeTranscribe: make(chan struct{}, 1),
 		wakeCards:      make(chan struct{}, 1),
 		wakeReviews:    make(chan struct{}, 1),
@@ -206,6 +210,14 @@ func (w *Worker) SetAudioURLTTL(d time.Duration) {
 // it before Start; without it the card error says cards are disabled.
 func (w *Worker) EnableCards(maker CardMaker) {
 	w.cards = maker
+}
+
+// SetCardsAtOnce sets how many cards are made side by side. Call it before
+// Start. Two make better use of the GPU than one: while a card waits for one
+// long answer the other fills the model's batch. A third gained nothing in the
+// load test of 2026-12-23: the cards then wait for the transcription.
+func (w *Worker) SetCardsAtOnce(n int) {
+	w.cardsAtOnce = max(1, n)
 }
 
 // EnablePatients lets the card stage use the patient's history and register
@@ -337,14 +349,17 @@ func (w *Worker) serve(ctx context.Context, lock *store.WorkerLock) {
 	stages.Add(1)
 	go func() {
 		defer stages.Done()
-		w.run(runCtx, w.wakeTranscribe, w.transcribe, store.StatusQueued)
+		w.run(runCtx, w.wakeTranscribe, w.transcribe, &queue{db: w.db, statuses: []store.Status{store.StatusQueued}})
 	}()
 	if w.cards != nil {
-		stages.Add(1)
-		go func() {
-			defer stages.Done()
-			w.run(runCtx, w.wakeCards, w.makeCard, store.StatusRoles, store.StatusWritingCard)
-		}()
+		q := &queue{db: w.db, statuses: []store.Status{store.StatusRoles, store.StatusWritingCard}}
+		for range w.cardsAtOnce {
+			stages.Add(1)
+			go func() {
+				defer stages.Done()
+				w.run(runCtx, w.wakeCards, w.makeCard, q)
+			}()
+		}
 	}
 
 	if w.reviewer != nil {
@@ -389,11 +404,15 @@ func wake(ch chan struct{}) {
 	}
 }
 
-func (w *Worker) run(ctx context.Context, wakeCh <-chan struct{}, handle func(context.Context, store.Appointment) error, statuses ...store.Status) {
+func (w *Worker) run(ctx context.Context, wakeCh chan struct{}, handle func(context.Context, store.Appointment) error, q *queue) {
 	for ctx.Err() == nil {
-		a, err := w.db.Next(ctx, statuses...)
+		a, err := q.take(ctx)
 		if err == nil {
+			// One wake-up may stand for several recordings: let another loop of
+			// this stage, if there is one asleep, look for the next.
+			wake(wakeCh)
 			err = handle(ctx, a)
+			q.done(a.ID)
 		}
 		switch {
 		case err == nil:
@@ -407,7 +426,7 @@ func (w *Worker) run(ctx context.Context, wakeCh <-chan struct{}, handle func(co
 		default:
 			// The database itself is failing; do not spin on the same row.
 			if ctx.Err() == nil {
-				slog.Error("worker", "statuses", statuses, "error", err)
+				slog.Error("worker", "statuses", q.statuses, "error", err)
 			}
 			select {
 			case <-ctx.Done():

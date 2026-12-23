@@ -628,6 +628,95 @@ func TestCardIsMadeWithTheClinicsDrugNamesPutRight(t *testing.T) {
 	}
 }
 
+// gatedCards holds every card until release and says how many are being made.
+type gatedCards struct {
+	fakeCards
+	started chan string
+	release chan struct{}
+	now     atomic.Int32
+	most    atomic.Int32
+}
+
+func (g *gatedCards) Make(ctx context.Context, lines []card.Line, roles map[string]string, p *card.Patient, progress func(float64)) (*card.Card, error) {
+	n := g.now.Add(1)
+	defer g.now.Add(-1)
+	for m := g.most.Load(); n > m && !g.most.CompareAndSwap(m, n); m = g.most.Load() {
+	}
+	g.started <- lines[0].Text
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return g.fakeCards.Make(ctx, lines, roles, p, progress)
+}
+
+func TestTwoCardsAreMadeAtOnceAndNoneTwice(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	want := map[string]bool{}
+	var ids []string
+	for range 5 {
+		id := e.addRecording(t)
+		_ = e.db.SaveTranscript(ctx, id, json.RawMessage(`{"text":"x","phrases":[{"text":"`+id+`","speaker":"speaker_0"}]}`), nil, 1)
+		_ = e.db.SetStatus(ctx, id, store.StatusRoles, 45)
+		ids, want[id] = append(ids, id), true
+	}
+	cards := &gatedCards{started: make(chan string, 20), release: make(chan struct{})}
+	w := newTestWorker(e, &fakeRunner{})
+	// Only the wake-up may bring the second loop in, not the poll.
+	w.idlePoll = time.Minute
+	w.EnableCards(cards)
+	w.SetCardsAtOnce(2)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer w.Wait()
+	defer cancel()
+	_ = w.Start(runCtx)
+
+	first, second := <-cards.started, <-cards.started
+	if first == second {
+		t.Fatalf("one appointment taken twice: %s", first)
+	}
+	close(cards.release)
+	for _, id := range ids {
+		waitFor(t, e.db, id, func(a store.Appointment) bool { return a.Status == store.StatusDone })
+	}
+	seen := map[string]int{first: 1, second: 1}
+	for range 3 {
+		seen[<-cards.started]++
+	}
+	if len(seen) != len(want) || len(cards.started) != 0 || cards.most.Load() != 2 {
+		t.Fatalf("made %v, at once %d", seen, cards.most.Load())
+	}
+}
+
+func TestDoctorsTakeTurns(t *testing.T) {
+	e := newEnv(t)
+	other := e
+	created, err := e.db.CreateUser(context.Background(), store.User{ClinicID: e.clinicID, Username: "vet2", PasswordHash: e.user.PasswordHash, DisplayName: "vet2", Role: store.RoleDoctor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.user = created
+	a1, a2, a3 := e.addRecording(t), e.addRecording(t), e.addRecording(t)
+	b1, b2 := other.addRecording(t), other.addRecording(t)
+
+	q := &queue{db: e.db, statuses: []store.Status{store.StatusQueued}}
+	for i, want := range []string{a1, b1, a2, b2, a3} {
+		a, err := q.take(context.Background())
+		if err != nil || a.ID != want {
+			t.Fatalf("turn %d: got %s, want %s (%v)", i, a.ID, want, err)
+		}
+	}
+	if _, err := q.take(context.Background()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("all are taken: %v", err)
+	}
+	q.done(a2)
+	if a, err := q.take(context.Background()); err != nil || a.ID != a2 {
+		t.Fatalf("given back: %v %v", a.ID, err)
+	}
+}
+
 func TestEveryPieceOfWorkIsRecordedForTheLoadPage(t *testing.T) {
 	e := newEnv(t)
 	id := e.addRecording(t)

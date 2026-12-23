@@ -241,17 +241,27 @@ func (s *DB) ListAppointments(ctx context.Context, userID string, before time.Ti
 	return collectAppointments(rows)
 }
 
-// Next returns the oldest appointment in any of the given statuses, for the
-// worker to pick up. ErrNotFound means there is nothing to do.
-func (s *DB) Next(ctx context.Context, statuses ...Status) (Appointment, error) {
+// NextInTurn returns the next appointment in one of the statuses, or
+// ErrNotFound. The doctors take turns: a doctor not in
+// served goes first, then the one served longest ago (served runs from the
+// longest ago to the latest); a doctor's own appointments go oldest first.
+// The appointments in busy are being worked on and are passed over.
+func (s *DB) NextInTurn(ctx context.Context, busy, served []string, statuses ...Status) (Appointment, error) {
 	names := make([]string, len(statuses))
 	for i, st := range statuses {
 		names[i] = string(st)
 	}
+	if busy == nil {
+		busy = []string{}
+	}
+	if served == nil {
+		served = []string{}
+	}
 	return scanAppointment(s.pool.QueryRow(ctx,
 		`SELECT `+columns(withContent)+`
 		 FROM appointments a LEFT JOIN appointment_content c ON c.appointment_id = a.id
-		 WHERE a.status = ANY($1) ORDER BY a.created_at, a.id LIMIT 1`, names))
+		 WHERE a.status = ANY($1) AND a.id <> ALL($2::uuid[])
+		 ORDER BY array_position($3::uuid[], a.user_id) NULLS FIRST, a.created_at, a.id LIMIT 1`, names, busy, served))
 }
 
 // ResetInterrupted puts appointments a restart cut off mid-transcription back

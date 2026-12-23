@@ -97,6 +97,7 @@ func Run() error {
 		model := llm.NewClient(cfg.LLMURL, cfg.LLMModel, cfg.LLMTimeout)
 		cards := card.NewGenerator(model, card.VetAppointment)
 		worker.EnableCards(cards)
+		worker.SetCardsAtOnce(cfg.CardsAtOnce)
 		worker.EnableTemplates(db, cards)
 		worker.EnableDrugs(loadDrugs(cfg.DrugLists))
 		layout = cards

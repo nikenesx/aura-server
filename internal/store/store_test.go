@@ -282,7 +282,7 @@ func TestAppointmentLifecycle(t *testing.T) {
 	if err != nil || a.Status != store.StatusQueued || a.Card != nil || a.ClinicID != e.Clinic.ID {
 		t.Fatalf("new appointment: %v %+v", err, a)
 	}
-	if next, err := db.Next(ctx, store.StatusQueued); err != nil || next.ID != id {
+	if next, err := db.NextInTurn(ctx, nil, nil, store.StatusQueued); err != nil || next.ID != id {
 		t.Fatalf("next queued: %v %+v", err, next)
 	}
 
@@ -440,7 +440,7 @@ func TestUploadLifecycle(t *testing.T) {
 	if page, _ := db.ListAppointments(ctx, u1.ID, time.Time{}, 10); len(page) != 1 || page[0].ID != queued {
 		t.Fatalf("history: %+v", page)
 	}
-	if next, err := db.Next(ctx, store.StatusQueued); err != nil || next.ID != queued {
+	if next, err := db.NextInTurn(ctx, nil, nil, store.StatusQueued); err != nil || next.ID != queued {
 		t.Fatalf("worker queue: %v %+v", err, next)
 	}
 
